@@ -1,4 +1,6 @@
-const UA = "OpenCatch/1.0 (local-first growth tool; contact: local)";
+import { scoreThreadRelevance, getSonaWeights } from "./rvfIntelligence.mjs";
+
+const UA = "OpenCatch/2.0 (local-first RuVector growth tool; contact: local)";
 
 export function seedCommunityTargets(db, projectId, keywords = []) {
   const subs = ["SaaS", "Entrepreneur", "indiehackers", "SideProject", "startups", "marketing"];
@@ -122,9 +124,21 @@ export async function scanLiveConversations(db, project) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
   `);
   const existsStmt = db.prepare("SELECT id FROM catches WHERE project_id = ? AND thread_url = ?");
+  const sona = getSonaWeights(project.id);
+
+  // Enrich every discovered thread with real RuVector HNSW semantic similarity + SONA channel weight
+  const scored = [];
+  for (const item of discovered) {
+    const rel = await scoreThreadRelevance(project.id, `${item.thread_title} ${item.thread_excerpt}`);
+    const chBoost = sona.channels[item.platform]?.score ? Math.round((sona.channels[item.platform].score - 0.5) * 20) : 0;
+    const semanticScore = Math.round(rel.similarity * 100);
+    const combinedIntent = Math.max(40, Math.min(99, Math.round(item.intent_score * 0.55 + semanticScore * 0.45 + chBoost)));
+    scored.push({ ...item, intent_score: combinedIntent, semanticScore });
+  }
+  scored.sort((a, b) => b.intent_score - a.intent_score);
 
   let added = 0;
-  for (const item of discovered) {
+  for (const item of scored) {
     if (existsStmt.get(project.id, item.thread_url)) continue;
     const draft = draftVoiceMatchedReply(project, item);
     insert.run(
@@ -141,7 +155,7 @@ export async function scanLiveConversations(db, project) {
     );
     added++;
   }
-  return { scanned: discovered.length, added };
+  return { scanned: scored.length, added };
 }
 
 function scoreIntent(text) {

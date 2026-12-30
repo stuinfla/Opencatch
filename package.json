@@ -1,7 +1,7 @@
 {
   "name": "opencatch",
-  "version": "1.0.0",
-  "description": "Free, self-hosted, multi-project AI CMO & organic growth engine — clean-room reverse-engineered and upgraded from HeyCatch.",
+  "version": "2.0.0",
+  "description": "Free, self-hosted, multi-project AI CMO & organic growth OS powered by RuVector RVF HNSW, SONA self-learning, and AgentDB.",
   "type": "module",
   "main": "src/server.mjs",
   "bin": {
@@ -15,5 +15,9 @@
   "engines": {
     "node": ">=22.19.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@ruvector/rvf": "^0.4.12",
+    "@ruvector/rvf-node": "^0.4.7"
+  }
 }

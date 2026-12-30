@@ -103,6 +103,7 @@ function updateSidebarBadges() {
   $("badgeScore").textContent = w.audits[0] ? `${w.audits[0].score}%` : "—";
   $("badgeDeck").textContent = String(w.deck.filter(c => c.status === "deck").length);
   $("badgeCatches").textContent = String(w.catches.filter(c => c.status === "pending").length);
+  if ($("badgeRvf")) $("badgeRvf").textContent = String(w.intelligence?.rvf?.totalVectors ?? 0);
 }
 
 function renderEmptyWelcome() {
@@ -133,6 +134,7 @@ function renderActiveTab() {
     health: renderHealth,
     blog: renderBlog,
     analytics: renderAnalytics,
+    intelligence: renderIntelligence,
     chat: renderChat
   };
   (map[state.activeTab] || renderOverview)();
@@ -864,6 +866,104 @@ function renderAnalytics() {
     </div>
   `;
   $("btnCopySdk2").onclick = () => copyText(installPrompt, "1-Prompt SDK install copied!");
+}
+
+function renderIntelligence() {
+  const { project, intelligence } = state.workspace;
+  const rvf = intelligence?.rvf || { totalVectors: 0, totalSegments: 0, fileSizeBytes: 0, epoch: 0, compactionState: "idle" };
+  const sona = intelligence?.sona || { totalSignals: 0, projectSignals: 0, topAngles: [], topChannels: [], promotedPatterns: [], recentTrajectories: [] };
+
+  $("pageTitle").textContent = "RuVector RVF & SONA Self-Learning Brain";
+  $("pageSubtitle").textContent = `${intelligence?.engine || "@ruvector/rvf + SONA + AgentDB"} — learns from every swipe, reply, rating, and conversion.`;
+  $("topbarActions").innerHTML = `<span class="pill pill-green">RVF Epoch #${rvf.epoch} · ${rvf.totalVectors} vectors</span>`;
+
+  $("contentArea").innerHTML = `
+    <div class="grid-4">
+      <div class="card">
+        <div class="kpi-label">RVF Vectors Indexed</div>
+        <div class="kpi-val">${rvf.totalVectors}</div>
+        <div style="font-size:12px;color:var(--muted);">${rvf.totalSegments} segments · ${(rvf.fileSizeBytes / 1024).toFixed(1)} KB</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">SONA Reward Signals</div>
+        <div class="kpi-val">${sona.totalSignals}</div>
+        <div style="font-size:12px;color:var(--muted);">${sona.projectSignals} for ${esc(project.name)}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Cross-Project Winners</div>
+        <div class="kpi-val">${sona.promotedPatterns.length}</div>
+        <div style="font-size:12px;color:var(--muted);">Auto-promoted to AgentDB + RVF</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">HNSW Index State</div>
+        <div class="kpi-val" style="font-size:22px;color:#34d399;">ACTIVE</div>
+        <div style="font-size:12px;color:var(--muted);">256d Cosine · ${esc(rvf.compactionState)}</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-title"><span>Live RuVector HNSW Semantic Search (${esc(project.name)} + Global Winners)</span></div>
+      <form id="rvfSearchForm" style="display:flex;gap:8px;margin-bottom:12px;">
+        <input type="text" id="rvfSearchInput" placeholder="Search semantically (e.g. illegal sublet co-op monitoring, pricing objection, conversion fix)…" required />
+        <button class="btn btn-primary" type="submit">Query HNSW</button>
+      </form>
+      <div id="rvfSearchResults" style="color:var(--muted);font-size:13px;">Run a semantic query to retrieve nearest neighbors from <code>data/opencatch.rvf</code>.</div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>SONA Learned Video Angles</span><span class="pill pill-sky">Auto-Ranks Deck</span></div>
+        <table>
+          <thead><tr><th>Angle</th><th>SONA Weight</th><th>Signals</th></tr></thead>
+          <tbody>
+            ${sona.topAngles.map(a => `<tr><td><strong>${esc(a.name)}</strong></td><td><span class="pill ${a.score >= 60 ? "pill-green" : "pill-amber"}">${a.score}%</span></td><td>${a.signals}</td></tr>`).join("") || `<tr><td colspan="3" style="color:var(--muted);">Approve or archive cards in Videos &amp; Slideshows to train SONA weights.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>SONA Learned Channels</span><span class="pill pill-green">Funnel + Catches</span></div>
+        <table>
+          <thead><tr><th>Channel</th><th>SONA Weight</th><th>Signals</th></tr></thead>
+          <tbody>
+            ${sona.topChannels.map(c => `<tr><td><strong>${esc(c.name)}</strong></td><td><span class="pill ${c.score >= 60 ? "pill-green" : "pill-amber"}">${c.score}%</span></td><td>${c.signals}</td></tr>`).join("") || `<tr><td colspan="3" style="color:var(--muted);">Post catches or ingest signups/payments to train channel weights.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Promoted Cross-Project Winning Patterns (RVF + AgentDB)</span></div>
+      ${sona.promotedPatterns.map(p => `
+        <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;">
+          <span class="pill pill-green">+${p.reward}</span>
+          <span class="pill">${esc(p.sourceProject)}</span>
+          <span style="margin-left:6px;">${esc(p.pattern)}</span>
+        </div>
+      `).join("") || `<div style="color:var(--muted);">High-reward outcomes (&gt;= +0.8) are automatically promoted here and synced to AgentDB.</div>`}
+    </div>
+  `;
+
+  $("rvfSearchForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const q = $("rvfSearchInput").value.trim();
+    if (!q) return;
+    try {
+      const res = await api(`/api/projects/${project.id}/intelligence/search`, { method: "POST", body: { query: q, k: 6 } });
+      const hits = res.hits || [];
+      $("rvfSearchResults").innerHTML = hits.length
+        ? hits.map(h => `
+            <div style="padding:10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;background:var(--bg);">
+              <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                <strong>${esc(h.title)}</strong>
+                <span class="pill pill-green">${Math.round(h.similarity * 100)}% cosine · ${esc(h.kind)}</span>
+              </div>
+              <div style="font-size:12px;color:var(--muted);">${esc(h.snippet)}</div>
+            </div>
+          `).join("")
+        : `<div>No matching vectors found.</div>`;
+    } catch (err) { toast(err.message); }
+  };
 }
 
 function renderChat() {

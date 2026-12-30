@@ -1,11 +1,11 @@
 Created: 2026-12-30 11:30:00 EST
-Updated: 2026-12-30 11:30:00 EST
+Updated: 2026-12-30 16:58:00 EST
 Status: Accepted
 Reconciled to code: 2026-12-30
 
-# OpenCatch v1.0.0 — Free, Self-Hosted Multi-Project AI CMO
+# OpenCatch v2.0.0 — Free, Self-Hosted Multi-Project AI CMO (RuVector RVF + SONA + AgentDB)
 
-**OpenCatch** is a 100% free, local-first, multi-project organic growth engine built from an evidence-backed **REA (Reverse Engineer Anything)** reverse engineering of [heycatch.ai](https://heycatch.ai) and `@heycatch/sdk` v0.8.6 — delivering full feature parity **plus** major upgrades with **$0/month** recurring SaaS costs across unlimited projects.
+**OpenCatch v2.0.0** is a 100% free, local-first, self-learning multi-project organic growth OS built from an evidence-backed **REA (Reverse Engineer Anything)** reverse engineering of [heycatch.ai](https://heycatch.ai) and upgraded with **RuVector (`@ruvector/rvf` HNSW)**, **SONA closed-loop self-learning**, and **AgentDB** cross-project pattern promotion — at **$0/month** across unlimited projects.
 
 ## Quick Start
 
@@ -37,3 +37,4 @@ node bin/opencatch.mjs list
 ## Documentation
 - [REA Reverse Engineering Report](docs/REA-REVERSE-ENGINEERING-REPORT.md)
 - [ADR-001: OpenCatch Architecture](docs/ADR-001-opencatch-architecture.md)
+- [ADR-002: RuVector RVF + SONA Self-Learning Upgrade](docs/ADR-002-ruvector-sona-upgrade.md)
