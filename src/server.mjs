@@ -462,7 +462,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.1.0", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.2.0", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Portfolio 60-Second Morning Executive Brief
@@ -977,7 +977,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const server = createServer();
   server.listen(port, host, () => {
-    console.log(`OpenCatch v3.1.0 (RuVector RVF 384d + SONA + Live GEO Probe + Video Studio + Revenue A/B) running at http://${host}:${port}`);
+    console.log(`OpenCatch v3.2.0 (RuVector RVF 384d + SONA + Account-First Multi-Engine GEO + Video Studio + Revenue A/B) running at http://${host}:${port}`);
     console.log(`  • Dashboard:  http://${host}:${port}/`);
     console.log(`  • SDK:        http://${host}:${port}/sdk/opencatch.js`);
     console.log(`  • Install MD: http://${host}:${port}/agents.md`);

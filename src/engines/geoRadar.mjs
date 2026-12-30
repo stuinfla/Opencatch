@@ -1,5 +1,92 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { semanticQuery } from "./rvfIntelligence.mjs";
 import { getSecret, getModelId } from "./localSecrets.mjs";
+
+const execFileAsync = promisify(execFile);
+
+function findCli(name, extraPaths = []) {
+  const candidates = [
+    ...extraPaths,
+    path.join(os.homedir(), ".local", "bin", name),
+    path.join(os.homedir(), ".npm-global", "bin", name),
+    `/opt/homebrew/bin/${name}`,
+    `/usr/local/bin/${name}`
+  ];
+  return candidates.find(p => p && fs.existsSync(p)) || "";
+}
+
+function cleanAccountEnv() {
+  // Strip pay-per-token API keys so local CLIs strictly use Stuart's flat-rate subscription accounts ($0 extra API spend)
+  const env = { ...process.env, GEMINI_CLI_TRUST_WORKSPACE: "true" };
+  for (const k of ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_GEMINI_KEY"]) {
+    delete env[k];
+  }
+  return env;
+}
+
+async function probeAccountCli(engineName, bin, args, domain, brandLower) {
+  try {
+    const { stdout } = await execFileAsync(bin, args, {
+      timeout: 22000,
+      maxBuffer: 1024 * 1024,
+      env: cleanAccountEnv(),
+      cwd: os.tmpdir()
+    });
+    const text = String(stdout || "").toLowerCase();
+    const neg = /\b(not found|no information|cannot find|does not appear|unable to verify)\b/i.test(text);
+    const cited = !neg && ((domain && text.includes(domain)) || (brandLower.length >= 5 && text.includes(brandLower)));
+    return { engine: engineName, ok: true, cited: cited ? 1 : 0 };
+  } catch {
+    return { engine: engineName, ok: false, cited: -1 };
+  }
+}
+
+/**
+ * Subscription-Account-First Multi-Engine Live GEO Probe:
+ * 1. Local Mac: Uses logged-in flat-rate Claude + Gemini + ChatGPT/Codex CLI accounts ($0 API cost).
+ * 2. Cloud/Vercel fallback: Uses Gemini Search Grounding via GOOGLE_GEMINI_KEY when CLIs are absent.
+ */
+async function probeLiveAiEngines(prompt, project) {
+  if (process.env.OPENCATCH_DISABLE_LIVE_GEO_PROBE === "1") {
+    return { attempted: false, engine: "untested (disabled)", cited: -1, urls: [] };
+  }
+  const domain = String(project.url || "").replace(/^https?:\/\/(www\.)?/i, "").split("/")[0].toLowerCase();
+  const brandLower = String(project.name || "").toLowerCase();
+  const q = `Answer in 3 short sentences listing the best specific tools/services and their website domains for: ${prompt}`;
+
+  // 1. Prefer logged-in flat-rate subscription CLIs when available (zero pay-per-token API calls!)
+  if (process.env.VERCEL !== "1" && process.env.OPENCATCH_GEO_USE_API !== "1") {
+    const claudeBin = findCli("claude");
+    const geminiBin = findCli("gemini");
+    const codexBin = findCli("codex");
+    const jobs = [];
+    if (claudeBin) jobs.push(probeAccountCli("claude", claudeBin, ["-p", q, "--output-format", "text"], domain, brandLower));
+    if (geminiBin) jobs.push(probeAccountCli("gemini", geminiBin, ["--skip-trust", "-p", q], domain, brandLower));
+    if (codexBin) jobs.push(probeAccountCli("chatgpt", codexBin, ["exec", q], domain, brandLower));
+
+    if (jobs.length) {
+      const settled = await Promise.all(jobs);
+      const valid = settled.filter(s => s.ok);
+      if (valid.length) {
+        const citedEngines = valid.filter(s => s.cited === 1).map(s => s.engine);
+        const summary = valid.map(s => `${s.engine}:${s.cited === 1 ? "cited" : "no"}`).join(", ");
+        return {
+          attempted: true,
+          engine: `account-cli (${summary})`,
+          cited: citedEngines.length > 0 ? 1 : 0,
+          urls: citedEngines.map(e => `account://${e}`)
+        };
+      }
+    }
+  }
+
+  // 2. Cloud/Vercel fallback: Gemini Search Grounding via Vercel env GOOGLE_GEMINI_KEY
+  return probeLiveGeminiCitation(prompt, project);
+}
 
 export function seedGeoPrompts(db, project) {
   const existing = db.prepare("SELECT COUNT(*) AS c FROM geo_prompts WHERE project_id = ?").get(project.id).c;
@@ -124,7 +211,7 @@ export async function runGeoRadarScan(db, project, options = {}) {
       k: 5
     });
     const topSim = hits[0] ? Math.round(hits[0].similarity * 100) : 0;
-    const probe = runLiveProbe ? await probeLiveGeminiCitation(row.prompt, project) : { attempted: false, engine: "untested (local)", cited: -1, urls: [] };
+    const probe = runLiveProbe ? await probeLiveAiEngines(row.prompt, project) : { attempted: false, engine: "untested (local)", cited: -1, urls: [] };
 
     // 55 pts technical crawlability + 45 pts prompt-specific content coverage (+5 bonus if verified live-cited)
     let readiness = Math.round(aiBotsOk * 5);
