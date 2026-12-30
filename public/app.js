@@ -42,6 +42,33 @@ function toast(msg) {
 
 const BASE = window.location.pathname === "/opencatch" || window.location.pathname.startsWith("/opencatch/") ? "/opencatch" : "";
 
+function requestPasswordModal() {
+  return new Promise((resolve) => {
+    const overlay = $("authModalOverlay");
+    const form = $("authLoginForm");
+    const input = $("authPasswordInput");
+    const errEl = $("authErrorMsg");
+    const closeBtn = $("btnCloseAuthModal");
+    if (!overlay || !form || !input) return resolve(null);
+    input.value = "";
+    errEl.style.display = "none";
+    overlay.classList.remove("hidden");
+    setTimeout(() => input.focus(), 50);
+
+    const cleanup = (val) => {
+      overlay.classList.add("hidden");
+      form.onsubmit = null;
+      closeBtn.onclick = null;
+      resolve(val);
+    };
+    closeBtn.onclick = () => cleanup(null);
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      cleanup(input.value || null);
+    };
+  });
+}
+
 async function api(path, opts = {}, retryCount = 0) {
   const fullPath = path.startsWith("/") ? `${BASE}${path}` : path;
   const res = await fetch(fullPath, {
@@ -51,7 +78,7 @@ async function api(path, opts = {}, retryCount = 0) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && retryCount < 3) {
-    const pw = prompt("OpenCatch Dashboard Password:");
+    const pw = await requestPasswordModal();
     if (pw) {
       const loginRes = await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
       if (loginRes.ok) return api(path, opts, retryCount + 1);
@@ -132,9 +159,11 @@ function renderEmptyWelcome() {
       <div class="pill pill-green" style="margin-bottom:12px;">100% Free · Zero SaaS Subscriptions</div>
       <h2 style="margin:0 0 10px;font-size:24px;">Paste your first project URL to launch</h2>
       <p style="color:var(--muted);margin:0 0 22px;">OpenCatch crawls your live site, runs 60 Technical SEO, GEO &amp; Conversion checks, writes your Product Brief, ICPs &amp; Competitor map, builds a 20-card daily video deck, scans live Reddit &amp; HN threads, and gives you a drop-in first-party analytics SDK.</p>
-      <button class="btn btn-primary" onclick="document.getElementById('btnAddProject').click()">+ Add Your First Project</button>
+      <button class="btn btn-primary" id="btnEmptyAddProject">+ Add Your First Project</button>
     </div>
   `;
+  const emptyBtn = $("btnEmptyAddProject");
+  if (emptyBtn) emptyBtn.onclick = () => $("btnAddProject")?.click();
 }
 
 function renderActiveTab() {
@@ -417,7 +446,9 @@ function renderAudits() {
 }
 
 function renderVideos() {
-  const { project, deck } = state.workspace;
+  const { project, deck, founderVideos = [] } = state.workspace;
+  const latestFounder = founderVideos[0] || null;
+  const latestWhisper = latestFounder ? JSON.parse(latestFounder.whisper_qa_json || "{}") : null;
   const ready = deck.filter(c => c.status === "deck");
   const scheduled = deck.filter(c => c.status === "scheduled");
   const archived = deck.filter(c => c.status === "archived");
@@ -429,33 +460,44 @@ function renderVideos() {
   $("pageTitle").textContent = "Daily Videos & Slideshows (Unlimited Swipe Deck)";
   $("pageSubtitle").textContent = "Swipe right to Smart-Schedule, edit slides in phone frame, or render real 1080x1920 MP4 locally via FFmpeg.";
   $("topbarActions").innerHTML = `
-    <button class="btn btn-sky btn-sm" id="btnRenderFounder">Render Narrated Founder Video (Live Capture + QR)</button>
+    <select id="founderVoiceMode" class="select-input" style="width:auto;min-width:150px;">
+      <option value="auto">Voice: Auto (ElevenLabs → Local)</option>
+      <option value="elevenlabs">Voice: ElevenLabs Cloned</option>
+      <option value="macos">Voice: macOS Local TTS</option>
+      <option value="none">Voice: Silent Bed</option>
+    </select>
+    <button class="btn btn-sky btn-sm" id="btnRenderFounder">Render Narrated Founder Video</button>
     <button class="btn btn-sm" id="btnGen20">+ Generate 20 Fresh Cards</button>
     <button class="btn btn-primary btn-sm" id="btnCustomPost">+ Create Custom Post</button>
   `;
   $("btnRenderFounder").onclick = async () => {
     const btn = $("btnRenderFounder");
     btn.disabled = true;
-    toast("Capturing live site + rendering narrated 1080x1920 MP4 with QR end card…");
+    const voice = $("founderVoiceMode")?.value || "auto";
+    toast("Capturing live site + rendering narrated 1080x1920 MP4 + Whisper QA + QR end card…");
     try {
-      const r = await api(`/api/projects/${project.id}/video-studio/render`, { method: "POST", body: {} });
-      state.lastFounderVideo = r;
-      renderVideos();
-      toast(`Narrated Founder MP4 ready (${r.voiceEngine})!`);
+      const r = await api(`/api/projects/${project.id}/video-studio/render`, { method: "POST", body: { voice } });
+      await loadWorkspace();
+      const warn = [r.voiceWarning, r.captureWarning].filter(Boolean).join(" | ");
+      toast(`Founder MP4 ready (${r.voiceEngine}${r.whisperQa?.ran ? ` · Whisper ${r.whisperQa.word_accuracy_pct}%` : ""})${warn ? ` — ${warn}` : ""}`);
     } catch (err) { toast(err.message); }
     finally { btn.disabled = false; }
   };
   $("btnGen20").onclick = async () => {
-    await api(`/api/projects/${project.id}/deck/generate`, { method: "POST", body: { count: 20 } });
-    await loadWorkspace();
-    toast("Generated 20 fresh video & slideshow cards!");
+    try {
+      await api(`/api/projects/${project.id}/deck/generate`, { method: "POST", body: { count: 20 } });
+      await loadWorkspace();
+      toast("Generated 20 fresh video & slideshow cards!");
+    } catch (err) { toast(err.message); }
   };
   $("btnCustomPost").onclick = async () => {
     const hook = prompt("Enter your custom hook headline:");
     if (!hook) return;
-    await api(`/api/projects/${project.id}/deck/custom`, { method: "POST", body: { hook, title: hook } });
-    await loadWorkspace();
-    toast("Custom post added to top of your deck!");
+    try {
+      await api(`/api/projects/${project.id}/deck/custom`, { method: "POST", body: { hook, title: hook } });
+      await loadWorkspace();
+      toast("Custom post added to top of your deck!");
+    } catch (err) { toast(err.message); }
   };
 
   $("contentArea").innerHTML = `
@@ -494,7 +536,7 @@ function renderVideos() {
             <button class="btn btn-danger" id="btnArchiveCard">Archive</button>
           </div>
           ${activeCard.rendered_mp4 ? `<div style="margin-top:10px;"><a class="btn btn-sm btn-sky" href="${esc(BASE + activeCard.rendered_mp4)}" target="_blank" rel="noopener noreferrer">▶ Download / Play Rendered 1080x1920 MP4 ↗</a></div>` : ""}
-          ${state.lastFounderVideo ? `<div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);"><div style="font-size:12px;margin-bottom:6px;"><strong>Latest Narrated Founder Video (${esc(state.lastFounderVideo.voiceEngine)}):</strong> <a href="${esc(BASE + state.lastFounderVideo.rendered_mp4)}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);">Download MP4 ↗</a></div><video controls src="${esc(BASE + state.lastFounderVideo.rendered_mp4)}" style="width:220px;border-radius:10px;border:1px solid var(--border);"></video></div>` : ""}
+          ${latestFounder ? `<div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);"><div style="font-size:12px;margin-bottom:6px;"><strong>Latest Narrated Founder Video (${esc(latestFounder.voice_engine_used)} · ${esc(latestFounder.capture_mode)}${latestWhisper?.ran ? ` · Whisper QA ${latestWhisper.word_accuracy_pct}%` : ""}):</strong> <a href="${esc(BASE + latestFounder.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);">Download MP4 ↗</a></div>${latestFounder.voice_warning ? `<div style="font-size:11px;color:#fbbf24;margin-bottom:4px;">${esc(latestFounder.voice_warning)}</div>` : ""}<video controls src="${esc(BASE + latestFounder.url)}" style="width:220px;border-radius:10px;border:1px solid var(--border);"></video></div>` : ""}
         ` : `<div class="empty-state">No cards left in deck. Click "+ Generate 20 Fresh Cards".</div>`}
       </div>
     </div>
@@ -533,16 +575,20 @@ function renderVideos() {
     $("btnPrevSlide").onclick = () => { state.deckSlideIdx = Math.max(0, slideIdx - 1); renderVideos(); };
     $("btnNextSlide").onclick = () => { state.deckSlideIdx = Math.min(slides.length - 1, slideIdx + 1); renderVideos(); };
     $("btnApproveCard").onclick = async () => {
-      const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}`, { method: "PATCH", body: { status: "scheduled" } });
-      state.deckSlideIdx = 0;
-      await loadWorkspace();
-      toast(`Scheduled for ${r.scheduled_at}!`);
+      try {
+        const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}`, { method: "PATCH", body: { status: "scheduled" } });
+        state.deckSlideIdx = 0;
+        await loadWorkspace();
+        toast(`Scheduled for ${r.scheduled_at}!`);
+      } catch (err) { toast(err.message); }
     };
     $("btnArchiveCard").onclick = async () => {
-      await api(`/api/projects/${project.id}/deck/${activeCard.id}`, { method: "PATCH", body: { status: "archived" } });
-      state.deckSlideIdx = 0;
-      await loadWorkspace();
-      toast("Card archived");
+      try {
+        await api(`/api/projects/${project.id}/deck/${activeCard.id}`, { method: "PATCH", body: { status: "archived" } });
+        state.deckSlideIdx = 0;
+        await loadWorkspace();
+        toast("Card archived");
+      } catch (err) { toast(err.message); }
     };
     $("btnEditCard").onclick = () => openSlideEditor(activeCard);
     $("btnRenderMp4").onclick = async () => {
@@ -960,18 +1006,19 @@ function renderGeoRadar() {
   `;
   $("btnCopyLlms").onclick = () => copyText(llmsBlock, "/llms.txt citation block copied!");
   $("btnRunGeoRadar").onclick = async () => {
+    toast("Running live GEO citation readiness + AI search probe…");
     try {
-      await api(`/api/projects/${project.id}/geo-radar/scan`, { method: "POST" });
+      const r = await api(`/api/projects/${project.id}/geo-radar/scan`, { method: "POST" });
       await loadWorkspace();
-      toast("GEO Share-of-Voice scan complete!");
+      toast(`GEO Radar done! Avg readiness ${r.avgSov}% (${r.liveCitedCount || 0}/${r.liveProbedCount || 0} live AI citations)`);
     } catch (err) { toast(err.message); }
   };
 
   $("contentArea").innerHTML = `
     <div class="grid-3">
-      <div class="card"><div class="kpi-label">Avg AI Citation Readiness</div><div class="kpi-val">${avgSov}%</div><div style="font-size:12px;color:var(--muted);">Grounded in robots.txt + schema + RVF HNSW</div></div>
+      <div class="card"><div class="kpi-label">Avg AI Citation Readiness</div><div class="kpi-val">${avgSov}%</div><div style="font-size:12px;color:var(--muted);">Grounded in robots.txt + schema + RuVector HNSW</div></div>
       <div class="card"><div class="kpi-label">Tracked Buyer Prompts</div><div class="kpi-val">${geoPrompts.length}</div><div style="font-size:12px;color:var(--muted);">Add any buyer question below</div></div>
-      <div class="card"><div class="kpi-label">Direct-Answer Coverage</div><div class="kpi-val">${geoPrompts.filter(p => p.has_direct_answer).length}/${geoPrompts.length}</div><div style="font-size:12px;color:var(--muted);">Prompts with verified FAQ + semantic match</div></div>
+      <div class="card"><div class="kpi-label">Live AI Search Citations</div><div class="kpi-val">${geoPrompts.filter(p => p.live_cited === 1).length}/${geoPrompts.filter(p => p.live_cited >= 0).length || geoPrompts.length}</div><div style="font-size:12px;color:var(--muted);">Verified via live Gemini Google Search grounding</div></div>
     </div>
 
     <div class="card" style="margin-bottom:16px;">
@@ -982,24 +1029,30 @@ function renderGeoRadar() {
     </div>
 
     <div class="card" style="margin-bottom:16px;">
-      <div class="card-title"><span>Buyer Prompt Share-of-Voice Matrix</span></div>
+      <div class="card-title"><span>Buyer Prompt Citation Readiness &amp; Live AI Probe Matrix</span></div>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Buyer Prompt</th><th>Readiness</th><th>Content Match</th><th>Live AI Probe</th><th>Gaps to #1 Citation</th><th>Action</th></tr></thead>
           <tbody>
-            ${geoPrompts.map(p => `
+            ${geoPrompts.map(p => {
+              const probeBadge = p.live_cited === 1
+                ? `<span class="pill pill-green">Cited Live</span>`
+                : p.live_cited === 0
+                ? `<span class="pill pill-amber">Not Cited Live</span>`
+                : `<span class="pill">${esc(p.live_probe_engine || "untested (local)")}</span>`;
+              return `
               <tr>
                 <td><strong>${esc(p.prompt)}</strong></td>
                 <td><span class="pill ${p.sov_score >= 80 ? "pill-green" : p.sov_score >= 60 ? "pill-amber" : "pill-red"}">${p.sov_score}%</span></td>
                 <td>${p.rvf_similarity}%</td>
-                <td><span class="pill">untested (local)</span></td>
+                <td>${probeBadge}</td>
                 <td style="color:var(--muted);font-size:12px;">${esc(p.missing_block || "Run scan")}</td>
                 <td>
                   <button class="btn btn-sm" data-copy-geo="${p.id}">Copy FAQPage JSON-LD</button>
                   <button class="btn btn-sm btn-danger" data-del-geo="${p.id}" style="margin-left:4px;">✕</button>
                 </td>
-              </tr>
-            `).join("")}
+              </tr>`;
+            }).join("")}
           </tbody>
         </table>
       </div>
@@ -1196,7 +1249,10 @@ async function renderMorningBrief() {
     </div>
   `;
 
-  $("btnCopyBrief").onclick = () => copyText(briefData?.markdown || "", "Morning Executive Brief copied!");
+  $("btnCopyBrief").onclick = () => {
+    if (!briefData?.markdown) return toast("Brief unavailable — reload and try again.");
+    copyText(briefData.markdown, "Morning Executive Brief copied!");
+  };
   $("btnValidateSocial").onclick = async () => {
     try {
       const r = await api(`/api/projects/${project.id}/social-publish/validate`, { method: "POST", body: { platform: "linkedin", text: briefData?.markdown || project.name } });

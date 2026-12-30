@@ -331,10 +331,30 @@ export function initSchema(db) {
       status TEXT DEFAULT 'ready',
       created_at TEXT DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS founder_videos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL,
+      url TEXT NOT NULL,
+      duration_sec REAL DEFAULT 0,
+      voice_mode TEXT DEFAULT 'auto',
+      voice_engine_used TEXT DEFAULT '',
+      voice_warning TEXT DEFAULT '',
+      capture_mode TEXT DEFAULT 'rendered-cards',
+      capture_warning TEXT DEFAULT '',
+      whisper_qa_json TEXT NOT NULL DEFAULT '{}',
+      qr_target_url TEXT DEFAULT '',
+      scenes_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
   `);
 
   // Safe idempotent column migrations for existing local SQLite databases
   try { db.exec("ALTER TABLE revenue_events ADD COLUMN payment_ref TEXT DEFAULT ''"); } catch {}
+  try { db.exec("ALTER TABLE geo_prompts ADD COLUMN live_cited INTEGER DEFAULT -1"); } catch {}
+  try { db.exec("ALTER TABLE geo_prompts ADD COLUMN live_probe_engine TEXT DEFAULT 'untested (local)'"); } catch {}
+  try { db.exec("ALTER TABLE geo_prompts ADD COLUMN live_cited_urls TEXT DEFAULT '[]'"); } catch {}
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_rev_payment_ref ON revenue_events(project_id, payment_ref) WHERE payment_ref != ''");
 }
 

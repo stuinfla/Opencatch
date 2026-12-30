@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPublicUrl } from "./safeFetch.mjs";
+import { getSecret } from "./localSecrets.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -28,12 +29,62 @@ async function probeDurationSec(filePath) {
   }
 }
 
+function wordErrorRateAccuracy(expected, actual) {
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+  const ref = norm(expected);
+  const hyp = norm(actual);
+  if (!ref.length) return 100;
+  // Standard Levenshtein edit distance on word sequences (penalizes substitutions, insertions, deletions & order errors)
+  const m = ref.length;
+  const n = hyp.length;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    for (let j = 1; j <= n; j++) {
+      const cost = ref[i - 1] === hyp[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  const wer = prev[n] / m;
+  return Math.max(0, Math.min(100, Math.round((1 - wer) * 100)));
+}
+
+async function runWhisperQa(mp4Path, expectedScript, tmpDir, language = "English") {
+  if (process.env.OPENCATCH_SKIP_WHISPER_QA === "1") {
+    return { ran: false, reason: "skipped by env", transcript: "", word_accuracy_pct: null, passed: null };
+  }
+  const hasWhisper = await checkBinary("whisper", ["--help"]);
+  if (!hasWhisper) {
+    return { ran: false, reason: "whisper CLI not installed on this host", transcript: "", word_accuracy_pct: null, passed: null };
+  }
+  try {
+    const outDir = path.join(tmpDir, "whisper");
+    fs.mkdirSync(outDir, { recursive: true });
+    const isEnglish = !language || /^english$/i.test(language);
+    await execFileAsync("whisper", [
+      mp4Path,
+      "--model", isEnglish ? "tiny.en" : "tiny",
+      "--output_format", "txt",
+      "--output_dir", outDir,
+      "--fp16", "False"
+    ], { timeout: 60000 });
+    const txtFile = path.join(outDir, `${path.basename(mp4Path, path.extname(mp4Path))}.txt`);
+    const transcript = fs.existsSync(txtFile) ? fs.readFileSync(txtFile, "utf8").trim() : "";
+    const acc = wordErrorRateAccuracy(expectedScript, transcript);
+    return { ran: true, transcript, word_accuracy_pct: acc, passed: acc >= 75 };
+  } catch (err) {
+    return { ran: false, reason: err.message, transcript: "", word_accuracy_pct: null, passed: null };
+  }
+}
+
 /**
  * Narrated Founder Video Studio:
- * - Captures a live Playwright screenshot of the project's website (when Chrome/Playwright is available)
- * - Generates per-scene voiceover (optional ElevenLabs cloned voice via env, local macOS `say`, or 48kHz silent bed)
+ * - Captures a live Playwright screenshot of the project's website with SSRF route interception
+ * - Generates per-scene voiceover (ElevenLabs cloned voice via env/local secrets, local macOS `say`, or 48kHz silent bed)
  * - Locks each scene's video duration to exact ffprobe audio duration (0.00s drift, loudnorm audio)
- * - Composites 1080x1920 vertical frames with burned-in captions + scannable UTM-tracked QR code end card
+ * - Runs automated Whisper back-transcription QA on the rendered MP4 when whisper CLI is available
+ * - Composites 1080x1920 vertical frames with burned-in captions + crisp Image.NEAREST UTM-tracked QR end card
  */
 export async function renderFounderWalkthroughMp4(project, options = {}, outputDir) {
   const [hasFfmpeg, hasFfprobe, hasPythonDeps] = await Promise.all([
@@ -181,7 +232,6 @@ for i, sc in enumerate(scenes):
         cy += 56
 
     d.text((76, 1780), f"{proj_name}  ·  Scene {i+1}/{len(scenes)}", font=f_foot, fill="#38bdf8")
-    d.text((1004 - 240, 1780), "OpenCatch v3.0", font=f_foot, fill="#64748b")
     img.save(os.path.join(out_dir, f"scene-{i}.png"))
 `;
 
@@ -189,29 +239,52 @@ for i, sc in enumerate(scenes):
 
     const segPaths = [];
     let voiceEngine = "silent-48khz";
+    let voiceWarning = "";
     const voiceMode = options.voice || "auto";
+    const elKey = getSecret("ELEVENLABS_API_KEY");
+    const elVoiceId = getSecret("STUART_ELEVENLABS_VOICE_ID");
 
-    for (let i = 0; i < scenes.length; i++) {
-      const pngPath = path.join(tmpDir, `scene-${i}.png`);
-      const segPath = path.join(tmpDir, `scene-${i}.mp4`);
-      let audioPath = "";
+    if (voiceMode === "elevenlabs" && (!elKey || !elVoiceId)) {
+      voiceWarning = "ElevenLabs requested but ELEVENLABS_API_KEY / STUART_ELEVENLABS_VOICE_ID not configured — falling back to local TTS.";
+    }
 
-      if ((voiceMode === "auto" || voiceMode === "elevenlabs") && process.env.ELEVENLABS_API_KEY && process.env.STUART_ELEVENLABS_VOICE_ID) {
+    // Lock ONE consistent voice engine across ALL scenes (never mix ElevenLabs scene 1 + macOS say scene 2!)
+    let sceneAudioPaths = [];
+    if ((voiceMode === "auto" || voiceMode === "elevenlabs") && elKey && elVoiceId) {
+      let allOk = true;
+      for (let i = 0; i < scenes.length; i++) {
         const mp3Path = path.join(tmpDir, `scene-${i}.mp3`);
-        const ok = await synthesizeElevenLabs(scenes[i].narration, mp3Path);
-        if (ok) { audioPath = mp3Path; voiceEngine = "elevenlabs-cloned"; }
+        const res = await synthesizeElevenLabs(scenes[i].narration, mp3Path, elKey, elVoiceId);
+        if (res.ok) {
+          sceneAudioPaths.push(mp3Path);
+        } else {
+          voiceWarning = `ElevenLabs API error on scene ${i + 1} (${res.reason}) — switched all scenes to local TTS for voice consistency.`;
+          allOk = false;
+          sceneAudioPaths = [];
+          break;
+        }
       }
+      if (allOk && sceneAudioPaths.length === scenes.length) voiceEngine = "elevenlabs-cloned";
+    }
 
-      if (!audioPath && voiceMode !== "none" && process.platform === "darwin" && fs.existsSync("/usr/bin/say")) {
+    if (!sceneAudioPaths.length && voiceMode !== "none" && process.platform === "darwin" && fs.existsSync("/usr/bin/say")) {
+      for (let i = 0; i < scenes.length; i++) {
         const aiffPath = path.join(tmpDir, `scene-${i}.aiff`);
         try {
           await execFileAsync("/usr/bin/say", ["-o", aiffPath, scenes[i].narration], { timeout: 15000 });
           if (fs.existsSync(aiffPath) && fs.statSync(aiffPath).size > 1000) {
-            audioPath = aiffPath;
-            voiceEngine = "macos-local-tts";
+            sceneAudioPaths.push(aiffPath);
           }
         } catch {}
       }
+      if (sceneAudioPaths.length === scenes.length) voiceEngine = "macos-local-tts";
+      else sceneAudioPaths = [];
+    }
+
+    for (let i = 0; i < scenes.length; i++) {
+      const pngPath = path.join(tmpDir, `scene-${i}.png`);
+      const segPath = path.join(tmpDir, `scene-${i}.mp4`);
+      const audioPath = sceneAudioPaths[i] || "";
 
       if (audioPath) {
         const exactDur = await probeDurationSec(audioPath);
@@ -254,6 +327,11 @@ for i, sc in enumerate(scenes):
       outPath
     ], { timeout: 30000 });
 
+    const totalDurationSec = await probeDurationSec(outPath);
+    const whisperQa = voiceEngine !== "silent-48khz" && options.runWhisperQa !== false
+      ? await runWhisperQa(outPath, scenes.map(s => s.narration).join(" "), tmpDir, project.language)
+      : { ran: false, reason: voiceEngine === "silent-48khz" ? "silent track" : "disabled", transcript: "", word_accuracy_pct: null, passed: null };
+
     // Prune ONLY oldest founder renders beyond 40 files (never delete contentDeck opencatch-card-*.mp4!)
     try {
       const mp4s = fs.readdirSync(outputDir).filter(f => f.startsWith("opencatch-founder-") && f.endsWith(".mp4")).map(f => ({ f, m: fs.statSync(path.join(outputDir, f)).mtimeMs })).sort((a, b) => b.m - a.m);
@@ -263,34 +341,39 @@ for i, sc in enumerate(scenes):
     return {
       outPath,
       filename: path.basename(outPath),
+      durationSec: Number((totalDurationSec - 0.25).toFixed(2)),
       hasLiveShot,
+      captureMode: hasLiveShot ? "live-playwright-capture" : "rendered-cards",
       captureWarning,
       hasQrEndCard: true,
       qrUrl,
+      voiceMode,
       voiceEngine,
-      scenesCount: scenes.length
+      voiceWarning,
+      whisperQa,
+      scenesCount: scenes.length,
+      scenes
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-async function synthesizeElevenLabs(text, destMp3) {
+async function synthesizeElevenLabs(text, destMp3, apiKey, voiceId) {
   try {
-    const voiceId = process.env.STUART_ELEVENLABS_VOICE_ID;
     const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`, {
       method: "POST",
-      headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY, "Content-Type": "application/json" },
+      headers: { "xi-api-key": apiKey, "Content-Type": "application/json" },
       body: JSON.stringify({ text, model_id: "eleven_multilingual_v2" }),
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(20000)
     });
-    if (!res.ok) return false;
+    if (!res.ok) return { ok: false, reason: `HTTP ${res.status}` };
     const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length < 1000) return false;
+    if (buf.length < 1000) return { ok: false, reason: "empty audio buffer" };
     fs.writeFileSync(destMp3, buf);
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: err.message };
   }
 }
 
@@ -299,8 +382,10 @@ async function tryCaptureLiveWebsite(url, destPng) {
     await assertPublicUrl(url);
     let pw;
     try { pw = await import("playwright"); } catch {
-      if (process.env.PLAYWRIGHT_PATH && fs.existsSync(process.env.PLAYWRIGHT_PATH)) {
-        pw = await import(process.env.PLAYWRIGHT_PATH);
+      const globalPath = "/Users/stuartkerr/.npm-global/lib/node_modules/playwright/index.js";
+      const customPath = process.env.PLAYWRIGHT_PATH || (fs.existsSync(globalPath) ? globalPath : "");
+      if (customPath && fs.existsSync(customPath)) {
+        pw = await import(customPath);
       } else {
         return { ok: false, reason: "Playwright not installed in project (set PLAYWRIGHT_PATH or npm i playwright)" };
       }
@@ -311,8 +396,21 @@ async function tryCaptureLiveWebsite(url, destPng) {
     try { browser = await chromium.launch({ channel: "chrome" }); } catch { browser = await chromium.launch(); }
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 12000 });
-      await page.waitForTimeout(800);
+      // SSRF guard on ALL Chromium navigations, redirects, and subrequests
+      await page.route("**/*", async (route) => {
+        const reqUrl = route.request().url();
+        if (reqUrl.startsWith("data:") || reqUrl.startsWith("blob:") || reqUrl.startsWith("about:")) {
+          return route.continue();
+        }
+        try {
+          await assertPublicUrl(reqUrl);
+          return route.continue();
+        } catch {
+          return route.abort("blockedbyclient");
+        }
+      });
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 14000 });
+      await page.waitForTimeout(1000);
       await page.screenshot({ path: destPng });
       return { ok: fs.existsSync(destPng) };
     } finally {

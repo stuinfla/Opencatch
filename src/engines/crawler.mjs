@@ -138,14 +138,41 @@ export async function runLiveAudit(rawUrl, options = {}) {
   }
 
   const aiBotsAllowed = (bot) => {
-    if (!homeRes.ok || !robotsRes.ok || !robotsTxt.trim()) return false;
-    const sections = robotsTxt.split(/(?=^User-Agent:)/im);
-    const botRe = new RegExp(`^User-Agent:\\s*${bot}\\b`, "im");
-    const specific = sections.find(s => botRe.test(s));
-    const wildcard = sections.find(s => /^User-Agent:\s*\*\s*$/im.test(s));
-    const target = specific || wildcard;
-    if (!target) return false;
-    return !/^Disallow:\s*\/\s*$/im.test(target);
+    if (!homeRes.ok) return false;
+    // RFC 9309 §2.3.1.3: missing /robots.txt (404) means crawling is ALLOWED by default
+    if (robotsRes.status === 404 || (robotsRes.ok && !robotsTxt.trim())) return true;
+    if (!robotsRes.ok) return false;
+    // RFC 9309 group parser: strip inline # comments, merge duplicate User-agent groups, exact token match
+    const byAgent = new Map();
+    let currentAgents = [];
+    let seenRule = false;
+    for (const rawLine of robotsTxt.split(/\r?\n/)) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) {
+        if (seenRule) { currentAgents = []; seenRule = false; }
+        continue;
+      }
+      const m = line.match(/^([A-Za-z-]+)\s*:\s*(.*)$/);
+      if (!m) continue;
+      const field = m[1].toLowerCase();
+      const val = m[2].trim();
+      if (field === "user-agent") {
+        if (seenRule) { currentAgents = []; seenRule = false; }
+        const agent = val.toLowerCase();
+        currentAgents.push(agent);
+        if (!byAgent.has(agent)) byAgent.set(agent, []);
+      } else if ((field === "disallow" || field === "allow") && currentAgents.length) {
+        seenRule = true;
+        for (const a of currentAgents) byAgent.get(a).push({ field, val });
+      }
+    }
+
+    const botLower = bot.toLowerCase();
+    const rules = byAgent.get(botLower) || byAgent.get("*");
+    if (!rules || !rules.length) return true;
+    const blocksRoot = rules.some(r => r.field === "disallow" && r.val === "/");
+    const explicitlyAllowsRoot = rules.some(r => r.field === "allow" && r.val === "/");
+    return !blocksRoot || explicitlyAllowsRoot;
   };
 
   const h = homeRes.headers || {};

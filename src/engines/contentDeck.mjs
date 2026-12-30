@@ -168,6 +168,15 @@ for i, s in enumerate(slides):
   }));
 
   try {
+    await Promise.all([
+      execFileAsync("ffmpeg", ["-version"], { timeout: 4000 }),
+      execFileAsync("python3", ["-c", "import PIL"], { timeout: 4000 })
+    ]);
+  } catch {
+    throw Object.assign(new Error("Local FFmpeg, Python 3, and Pillow are required for MP4 rendering (unavailable on serverless)."), { statusCode: 501 });
+  }
+
+  try {
     await execFileAsync("python3", ["-c", pyScript, JSON.stringify(safeSlides), item.angle || "OpenCatch", tmpDir], { timeout: 20000 });
 
     const segmentPaths = [];

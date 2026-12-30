@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenCatch v3.0.0 — Self-Learning Growth OS (RuVector + SONA + GEO Radar + Revenue A/B)</title>
+  <title>OpenCatch v3.1.0 — Self-Learning Growth OS (RuVector Neural + Live GEO Probe + Revenue A/B)</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -12,7 +12,7 @@
       <div class="brand">
         <div class="brand-mark">OC</div>
         <div>
-          <div class="brand-name">OpenCatch <span class="ver-pill">v3.0.0</span></div>
+          <div class="brand-name">OpenCatch <span class="ver-pill">v3.1.0</span></div>
           <div class="brand-sub">Growth OS · RuVector · $0/mo</div>
         </div>
       </div>
@@ -121,6 +121,22 @@
         <button id="btnCloseEditor" class="icon-btn" aria-label="Close">✕</button>
       </div>
       <div id="editorBody" class="editor-layout"></div>
+    </div>
+  </div>
+
+  <!-- Password Login Modal (replaces insecure window.prompt) -->
+  <div id="authModalOverlay" class="modal-overlay hidden">
+    <div class="modal-card" style="max-width:420px;">
+      <div class="modal-header">
+        <h2>OpenCatch Admin Sign-In</h2>
+        <button id="btnCloseAuthModal" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <form id="authLoginForm" style="display:flex;flex-direction:column;gap:12px;">
+        <label class="micro-label" for="authPasswordInput">DASHBOARD PASSWORD</label>
+        <input id="authPasswordInput" type="password" autocomplete="current-password" placeholder="Enter OPENCATCH_ADMIN_PASSWORD" required />
+        <div id="authErrorMsg" style="color:#f87171;font-size:12px;display:none;"></div>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+      </form>
     </div>
   </div>
 
