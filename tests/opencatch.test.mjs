@@ -130,4 +130,43 @@ test("5. Short-link redirector + First-party Analytics Ingest + AI CMO Chat work
   const cmo = await cmoRes.json();
   assert.ok(cmo.content.includes("HeyCatch Benchmark"));
   assert.ok(cmo.reasoning.length > 20);
+  assert.match(cmo.reasoning, /RuVector RVF HNSW/);
+});
+
+test("6. RuVector RVF HNSW semantic search & SONA self-learning closed loop work end-to-end", async () => {
+  const intelBefore = await (await fetch(`${baseUrl}/api/projects/${projectId}/intelligence`)).json();
+  assert.ok(intelBefore.rvf.totalVectors >= 4, `Expected >=4 RVF vectors, got ${intelBefore.rvf.totalVectors}`);
+
+  // Run real HNSW semantic search
+  const searchRes = await fetch(`${baseUrl}/api/projects/${projectId}/intelligence/search`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ query: "organic growth marketing founders SEO", k: 3 })
+  });
+  assert.equal(searchRes.status, 200);
+  const searchData = await searchRes.json();
+  assert.ok(searchData.hits.length >= 1);
+  assert.ok(searchData.hits[0].similarity > 0);
+
+  // Fire a real paid conversion via /api/ingest and verify SONA self-learning records it
+  const payRes = await fetch(`${baseUrl}/api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      projectKey,
+      sessionId: "sess_sona_1",
+      distinctId: "anon_sona_1",
+      userId: "usr_sona_1",
+      event: "payment_succeeded",
+      path: "/checkout",
+      utm_source: "reddit",
+      set: { plan: "pro" }
+    })
+  });
+  assert.equal(payRes.status, 200);
+
+  const intelAfter = await (await fetch(`${baseUrl}/api/projects/${projectId}/intelligence`)).json();
+  assert.ok(intelAfter.sona.totalSignals > intelBefore.sona.totalSignals, "Expected SONA signal count to increase");
+  assert.ok(intelAfter.sona.topChannels.some(c => c.name === "reddit"), "Expected reddit channel weight learned by SONA");
+  assert.ok(intelAfter.sona.promotedPatterns.length >= 1, "Expected winning pattern promoted");
 });

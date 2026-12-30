@@ -11,6 +11,13 @@ import { generateDailyDeck, pickSmartScheduleSlot, renderSlideshowMp4 } from "./
 import { seedBlogCalendar, buildSeoGeoArticle } from "./engines/blogEngine.mjs";
 import { ingestEvent, getAnalyticsOverview, getUserJourney } from "./engines/analytics.mjs";
 import { answerCmoQuestion } from "./engines/cmoChat.mjs";
+import {
+  indexProjectWorkspace,
+  indexDocument,
+  semanticQuery,
+  recordSonaOutcome,
+  getIntelligenceTelemetry
+} from "./engines/rvfIntelligence.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -145,6 +152,9 @@ export async function onboardProject(db, input) {
   generateDailyDeck(db, project, 20);
   seedBlogCalendar(db, project, foundation.keywords);
 
+  // Index full project workspace into RuVector RVF HNSW store
+  await indexProjectWorkspace(project, crawl, foundation);
+
   return { project, crawl };
 }
 
@@ -243,13 +253,22 @@ export function createServer(dbPath) {
       // API Health & Meta
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "1.0.0", projects: count, languages: SUPPORTED_LANGUAGES });
+        const intel = await getIntelligenceTelemetry(0);
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "2.0.0", engine: intel.engine, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
-      // Analytics Ingest (Public SDK Endpoint — CORS allowed)
+      // Analytics Ingest (Public SDK Endpoint — CORS allowed) + SONA conversion reward loop
       if (pathname === "/api/ingest" && req.method === "POST") {
         const body = await readBody(req);
-        return json(res, 200, ingestEvent(db, body), true);
+        const result = ingestEvent(db, body);
+        const ev = String(body.event || body.event_name || "");
+        const ch = String(body.utm_source || body.properties?.utm_source || "direct");
+        if (["signup", "signed_up", "account_created"].includes(ev)) {
+          await recordSonaOutcome({ projectId: result.project_id, kind: "conversion", channel: ch, reward: 1.0, summary: `Signup converted via ${ch}` });
+        } else if (["payment_succeeded", "subscription_started", "purchase", "paid"].includes(ev)) {
+          await recordSonaOutcome({ projectId: result.project_id, kind: "revenue", channel: ch, reward: 2.0, summary: `Paid customer converted via ${ch}` });
+        }
+        return json(res, 200, result, true);
       }
 
       // Projects CRUD
@@ -311,6 +330,7 @@ export function createServer(dbPath) {
             for (const doc of [foundation.productBrief, foundation.audience, foundation.competitors, foundation.launchPlan]) {
               docStmt.run(projectId, doc.doc_type, JSON.stringify(doc.summary_cards), JSON.stringify(doc.structured), doc.markdown);
             }
+            await indexProjectWorkspace(updated, crawl, foundation);
           }
           return json(res, 200, { project: updated });
         }
@@ -328,7 +348,18 @@ export function createServer(dbPath) {
           const health = db.prepare("SELECT * FROM account_health WHERE project_id = ? ORDER BY id ASC").all(projectId);
           const analytics = getAnalyticsOverview(db, projectId);
           const chat = db.prepare("SELECT * FROM cmo_messages WHERE project_id = ? ORDER BY id ASC").all(projectId);
-          return json(res, 200, { project, docs, tasks, audits, targets, catches, deck, media, blogs, health, analytics, chat, origin });
+          const intelligence = await getIntelligenceTelemetry(projectId);
+          return json(res, 200, { project, docs, tasks, audits, targets, catches, deck, media, blogs, health, analytics, chat, intelligence, origin });
+        }
+
+        // RuVector & SONA Intelligence Endpoints
+        if (sub === "intelligence" && req.method === "GET") {
+          return json(res, 200, await getIntelligenceTelemetry(projectId));
+        }
+        if (sub === "intelligence/search" && req.method === "POST") {
+          const body = await readBody(req);
+          const hits = await semanticQuery(String(body.query || ""), { projectId, k: Number(body.k || 8) });
+          return json(res, 200, { query: body.query || "", hits });
         }
 
         // Tasks toggle
@@ -361,8 +392,16 @@ export function createServer(dbPath) {
         const catchM = sub.match(/^catches\/(\d+)$/);
         if (catchM && req.method === "PATCH") {
           const body = await readBody(req);
+          const row = db.prepare("SELECT * FROM catches WHERE id = ? AND project_id = ?").get(Number(catchM[1]), projectId);
           db.prepare("UPDATE catches SET draft_reply = COALESCE(?, draft_reply), status = COALESCE(?, status), posted_at = CASE WHEN ? = 'posted' THEN datetime('now') ELSE posted_at END WHERE id = ? AND project_id = ?")
             .run(body.draft_reply ?? null, body.status ?? null, body.status ?? null, Number(catchM[1]), projectId);
+          if (row && (body.status === "posted" || body.status === "archived")) {
+            await recordSonaOutcome({
+              projectId, projectName: project.name, kind: "catch", channel: row.platform,
+              reward: body.status === "posted" ? 0.9 : -0.3,
+              summary: `${body.status === "posted" ? "Posted" : "Archived"} ${row.platform} reply: ${row.thread_title}`
+            });
+          }
           return json(res, 200, { ok: true });
         }
         if (sub === "targets" && req.method === "POST") {
@@ -434,6 +473,13 @@ export function createServer(dbPath) {
               cardId,
               projectId
             );
+            if (body.status === "scheduled" || body.status === "archived") {
+              await recordSonaOutcome({
+                projectId, projectName: project.name, kind: "video_card", angle: card.angle,
+                reward: body.status === "scheduled" ? 0.8 : -0.4,
+                summary: `${body.status === "scheduled" ? "Approved" : "Archived"} "${card.angle}" hook: ${card.hook}`
+              });
+            }
             return json(res, 200, { ok: true, scheduled_at: scheduledAt });
           }
         }
@@ -449,6 +495,7 @@ export function createServer(dbPath) {
             INSERT INTO blog_posts (project_id, title, slug, target_keyword, language, scheduled_date, word_count, seo_score, geo_score, content_md, schema_json, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, 95, 97, ?, ?, 'draft')
           `).run(projectId, title, slugify(title), kw, project.language || "English", dateStr, gen.words, gen.md, JSON.stringify(gen.schema));
+          await indexDocument({ id: `p${projectId}:blog:${info.lastInsertRowid}`, projectId, kind: "blog", title, text: gen.md.slice(0, 1500) });
           return json(res, 201, { id: Number(info.lastInsertRowid) });
         }
         const blogM = sub.match(/^blogs\/(\d+)(?:\/(generate))?$/);
@@ -512,7 +559,15 @@ export function createServer(dbPath) {
         const chatRateM = sub.match(/^chat\/(\d+)\/rate$/);
         if (chatRateM && req.method === "POST") {
           const body = await readBody(req);
+          const msg = db.prepare("SELECT * FROM cmo_messages WHERE id = ? AND project_id = ?").get(Number(chatRateM[1]), projectId);
           db.prepare("UPDATE cmo_messages SET rating = ? WHERE id = ? AND project_id = ?").run(body.rating || "", Number(chatRateM[1]), projectId);
+          if (msg && (body.rating === "up" || body.rating === "down")) {
+            await recordSonaOutcome({
+              projectId, projectName: project.name, kind: "cmo_chat",
+              reward: body.rating === "up" ? 0.7 : -0.5,
+              summary: `CMO answer rated ${body.rating}: ${msg.content.slice(0, 100)}`
+            });
+          }
           return json(res, 200, { ok: true });
         }
       }
@@ -534,7 +589,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const host = process.env.HOST || "127.0.0.1";
   const server = createServer();
   server.listen(port, host, () => {
-    console.log(`OpenCatch v1.0.0 running at http://${host}:${port}`);
+    console.log(`OpenCatch v2.0.0 (RuVector RVF + SONA + AgentDB) running at http://${host}:${port}`);
     console.log(`  • Dashboard:  http://${host}:${port}/`);
     console.log(`  • SDK:        http://${host}:${port}/sdk/opencatch.js`);
     console.log(`  • Install MD: http://${host}:${port}/agents.md`);

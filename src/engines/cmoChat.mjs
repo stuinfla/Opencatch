@@ -1,4 +1,5 @@
 import { getAnalyticsOverview } from "./analytics.mjs";
+import { semanticQuery, getSonaWeights } from "./rvfIntelligence.mjs";
 
 export async function answerCmoQuestion(db, project, question, effort = "medium") {
   const brief = db.prepare("SELECT * FROM foundation_docs WHERE project_id = ? AND doc_type = 'product_brief'").get(project.id);
@@ -13,16 +14,18 @@ export async function answerCmoQuestion(db, project, question, effort = "medium"
 
   const fixes = latestAudit ? JSON.parse(latestAudit.fixes_json || "[]") : [];
   const topFixes = fixes.slice(0, 3);
+  const rvfHits = await semanticQuery(question, { projectId: project.id, k: 3 });
+  const sona = getSonaWeights(project.id);
 
   const reasoningSteps = [
     `1. Loaded full workspace state for "${project.name}" (${project.url}).`,
-    `2. Inspected latest SEO/GEO & Conversion audit: ${latestAudit ? `${latestAudit.score}/100 (${fixes.length} open fixes)` : "not run yet"}.`,
-    `3. Checked distribution pipeline: ${deckReady} videos in swipe deck, ${scheduledPosts} scheduled, ${pendingCatches} community catches pending, ${blogsDraft} blog drafts ready.`,
-    `4. Evaluated funnel telemetry: ${analytics.funnel.map(f => `${f.step}=${f.count}`).join(" → ")}.`
+    `2. Queried RuVector RVF HNSW index: ${rvfHits.length} semantic hit(s) (${rvfHits.map(h => `${h.title} [${Math.round(h.similarity * 100)}%]`).join(", ") || "none"}).`,
+    `3. Inspected latest SEO/GEO & Conversion audit: ${latestAudit ? `${latestAudit.score}/100 (${fixes.length} open fixes)` : "not run yet"}.`,
+    `4. Checked distribution & SONA learning (${sona.totalSignals} total reward signals): ${deckReady} videos in swipe deck, ${scheduledPosts} scheduled, ${pendingCatches} catches pending.`,
+    `5. Evaluated funnel telemetry: ${analytics.funnel.map(f => `${f.step}=${f.count}`).join(" → ")}.`
   ];
   if (effort === "high") {
-    reasoningSteps.push(`5. Cross-referenced Account Health across ${healthRows.length} platforms to ensure recommended daily pace stays ban-safe.`);
-    reasoningSteps.push(`6. Ranked next actions by highest conversion leverage per 15 minutes of founder time.`);
+    reasoningSteps.push(`6. Cross-referenced Account Health across ${healthRows.length} platforms + ${sona.promotedPatterns.length} cross-project winning pattern(s).`);
   }
 
   // Optional local Ollama integration if user explicitly sets OPENCATCH_OLLAMA_MODEL (zero paid API keys!)
@@ -49,7 +52,7 @@ export async function answerCmoQuestion(db, project, question, effort = "medium"
 
   if (!answer) {
     answer = buildGroundedCmoReply({
-      project, question, latestAudit, topFixes, pendingCatches, deckReady, scheduledPosts, blogsDraft, tasksLeft, healthRows, analytics, brief
+      project, question, latestAudit, topFixes, pendingCatches, deckReady, scheduledPosts, blogsDraft, tasksLeft, healthRows, analytics, brief, rvfHits, sona
     });
   }
 
@@ -62,7 +65,7 @@ export async function answerCmoQuestion(db, project, question, effort = "medium"
 
 function buildGroundedCmoReply(ctx) {
   const q = String(ctx.question || "").toLowerCase();
-  const { project, latestAudit, topFixes, pendingCatches, deckReady, scheduledPosts, blogsDraft, tasksLeft, healthRows, analytics } = ctx;
+  const { project, latestAudit, topFixes, pendingCatches, deckReady, scheduledPosts, blogsDraft, tasksLeft, healthRows, analytics, rvfHits = [], sona = { totalSignals: 0, promotedPatterns: [] } } = ctx;
 
   if (/signup|drop|funnel|traffic|analytics|convert/i.test(q)) {
     const f = analytics.funnel;
@@ -104,6 +107,7 @@ function buildGroundedCmoReply(ctx) {
     `- **Site & GEO Readiness:** ${latestAudit ? `${latestAudit.score}/100 (${topFixes.length ? `top fix: ${topFixes[0].title}` : "all clear"})` : "Run your first live crawl in Website & SEO/GEO"}`,
     `- **Distribution Queue:** ${deckReady} videos/slideshows ready to swipe, ${scheduledPosts} scheduled, ${pendingCatches} live community catches pending, ${blogsDraft} SEO/GEO blog drafts ready.`,
     `- **Funnel Pulse:** ${analytics.dailySummary}`,
+    `- **RuVector & SONA Memory:** ${rvfHits.length ? `Matched "${rvfHits[0].title}" (${Math.round(rvfHits[0].similarity * 100)}% HNSW similarity)` : "Indexed"} · ${sona.totalSignals} self-learning signal(s) recorded.`,
     `- **Launch Checklist:** ${tasksLeft} task(s) remaining in Tasks 3.0.`,
     ``,
     `**Recommended next 15-minute move:** ${topFixes[0] ? `Fix "${topFixes[0].title}", then approve 2 slideshow cards and reply to 2 high-intent threads in Catches.` : `Approve 3 slideshow cards, reply to 3 high-intent threads in Catches, and verify live SDK attribution.`}`

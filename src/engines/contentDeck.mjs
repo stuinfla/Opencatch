@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
+import { getSonaWeights } from "./rvfIntelligence.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -36,8 +37,16 @@ export function generateDailyDeck(db, project, count = 20) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'deck')
   `);
 
+  // Rank angles dynamically using SONA self-learning reward weights (highest-converting angles first!)
+  const sona = getSonaWeights(project.id);
+  const rankedAngles = [...ANGLES].sort((a, b) => {
+    const wa = sona.angles[a.angle]?.score ?? 0.5;
+    const wb = sona.angles[b.angle]?.score ?? 0.5;
+    return wb - wa;
+  });
+
   const created = [];
-  const slice = ANGLES.slice(0, Math.min(count, ANGLES.length));
+  const slice = rankedAngles.slice(0, Math.min(count, rankedAngles.length));
   slice.forEach((tpl, idx) => {
     const hook = tpl.hook(name);
     const slides = [
@@ -48,7 +57,8 @@ export function generateDailyDeck(db, project, count = 20) {
     ];
     const caption = `${hook}\n\nMost founders overcomplicate distribution. Keep it tight, measure every channel, and double down on what converts.\n\nLink in bio (${shortUrl}/t).`;
     const hashtags = `#buildinpublic #indiehackers #saas #organicgrowth #${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-    const hookScore = 88 + ((idx * 7) % 11);
+    const sonaBoost = sona.angles[tpl.angle]?.score ? Math.round((sona.angles[tpl.angle].score - 0.5) * 16) : 0;
+    const hookScore = Math.max(70, Math.min(99, 88 + ((idx * 7) % 10) + sonaBoost));
     const info = insert.run(
       project.id,
       tpl.format,
