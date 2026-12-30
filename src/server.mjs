@@ -23,7 +23,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const PUBLIC_DIR = path.join(ROOT, "public");
 const SDK_DIR = path.join(ROOT, "sdk");
-const RENDERS_DIR = path.join(ROOT, "data/renders");
+const RENDERS_DIR = process.env.OPENCATCH_RENDERS_DIR || path.join(ROOT, "data/renders");
+const ADMIN_PASSWORD = process.env.OPENCATCH_ADMIN_PASSWORD || "";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -97,7 +98,7 @@ export async function onboardProject(db, input) {
     slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
   }
 
-  const projectKey = generateProjectKey();
+  const projectKey = input.project_key && /^ock_pk_[\w-]+$/.test(input.project_key) ? input.project_key : generateProjectKey();
   const info = db.prepare(`
     INSERT INTO projects (slug, name, url, exact_path, app_store_url, language, category, pricing, founder_story, brand_voice, project_key)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -195,19 +196,52 @@ Any visit to \`/t\` (TikTok), \`/i\` (Instagram), \`/r\` (Reddit), \`/x\` (X), \
 `;
 }
 
-export function createServer(dbPath) {
+function isAuthorized(req) {
+  if (!ADMIN_PASSWORD) return true;
+  const hdr = req.headers["x-opencatch-auth"] || "";
+  if (hdr === ADMIN_PASSWORD) return true;
+  const cookie = String(req.headers.cookie || "");
+  return cookie.split(";").some(c => c.trim() === `oc_auth=${encodeURIComponent(ADMIN_PASSWORD)}`);
+}
+
+let autoSeedPromise = null;
+async function ensureAutoSeeded(db) {
+  if (process.env.OPENCATCH_AUTO_SEED_RENTALWATCH !== "1") return;
+  const exists = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
+  if (exists > 0) return;
+  if (!autoSeedPromise) {
+    autoSeedPromise = onboardProject(db, {
+      url: "https://rentalwatchnyc.com",
+      name: "RentalWatch NYC",
+      category: "SaaS",
+      language: "English",
+      pricing: "$390/yr (<=50 units), $690/yr (51-150 units), $990/yr (151+ units) through Mar 31, 2027",
+      founder_story: "Weekly dated rental listing check across 26 rental sites + NYC Prohibited Buildings List for Manhattan co-ops and condos.",
+      brand_voice: "Calm, factual Manhattan co-op & condo board voice — zero hype, dated record.",
+      project_key: process.env.OPENCATCH_RENTALWATCH_KEY || "ock_pk_RRGPyWf7Wt1a-Xs9lJSqdwdhSj5doFeg"
+    }).catch(() => {}).finally(() => { autoSeedPromise = null; });
+  }
+  await autoSeedPromise;
+}
+
+export function createRequestHandler(dbPath) {
   const db = getDb(dbPath);
 
-  return http.createServer(async (req, res) => {
+  return async (req, res) => {
     try {
       const rawReqUrl = String(req.url || "/");
       if (!rawReqUrl.startsWith("/") || rawReqUrl.startsWith("//")) {
         return json(res, 400, { error: "Invalid request URL" });
       }
-      const hostHeader = String(req.headers.host || "127.0.0.1:4310").replace(/[^\w.:-]/g, "");
-      const urlObj = new URL(rawReqUrl, `http://${hostHeader}`);
-      const pathname = urlObj.pathname;
-      const origin = `${urlObj.protocol}//${urlObj.host}`;
+      const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "127.0.0.1:4310").replace(/[^\w.:-]/g, "");
+      const proto = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim() === "https" ? "https" : "http";
+      const urlObj = new URL(rawReqUrl, `${proto}://${hostHeader}`);
+      let pathname = urlObj.pathname;
+      const basePrefix = pathname === "/opencatch" || pathname.startsWith("/opencatch/") ? "/opencatch" : "";
+      if (basePrefix) {
+        pathname = pathname.slice("/opencatch".length) || "/";
+      }
+      const origin = `${proto}://${hostHeader}${basePrefix}`;
 
       if (req.method === "OPTIONS") {
         const isPublic = pathname === "/api/ingest" || pathname.startsWith("/sdk/") || pathname === "/agents.md";
@@ -216,9 +250,33 @@ export function createServer(dbPath) {
 
       // Same-origin guard for mutating dashboard API calls (excludes public /api/ingest)
       if (pathname.startsWith("/api/") && pathname !== "/api/ingest" && req.headers.origin) {
-        if (req.headers.origin !== origin) {
+        const expectedHostOrigin = `${proto}://${hostHeader}`;
+        if (req.headers.origin !== expectedHostOrigin) {
           return json(res, 403, { error: "Cross-origin access forbidden on dashboard API" });
         }
+      }
+
+      await ensureAutoSeeded(db);
+
+      // Optional dashboard login endpoint when OPENCATCH_ADMIN_PASSWORD is set
+      if (pathname === "/api/auth/login" && req.method === "POST") {
+        const body = await readBody(req);
+        if (!ADMIN_PASSWORD || body.password === ADMIN_PASSWORD) {
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Set-Cookie": `oc_auth=${encodeURIComponent(ADMIN_PASSWORD)}; Path=/; HttpOnly; SameSite=Lax${proto === "https" ? "; Secure" : ""}`
+          });
+          return res.end(JSON.stringify({ ok: true }));
+        }
+        return json(res, 401, { error: "Invalid password" });
+      }
+      if (pathname === "/api/auth/status" && req.method === "GET") {
+        return json(res, 200, { authRequired: Boolean(ADMIN_PASSWORD), authenticated: isAuthorized(req) });
+      }
+
+      // Protect dashboard project APIs when OPENCATCH_ADMIN_PASSWORD is configured
+      if (pathname.startsWith("/api/projects") && !isAuthorized(req)) {
+        return json(res, 401, { error: "Authentication required" });
       }
       // Static SDK & Agents Install Guide
       if (pathname === "/agents.md") {
@@ -573,6 +631,10 @@ export function createServer(dbPath) {
       }
 
       // Static dashboard files
+      if (pathname === "/" && basePrefix && !urlObj.pathname.endsWith("/")) {
+        res.writeHead(302, { Location: `${basePrefix}/` });
+        return res.end();
+      }
       let filePath = path.join(PUBLIC_DIR, pathname === "/" ? "index.html" : pathname);
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         filePath = path.join(PUBLIC_DIR, "index.html");
@@ -581,7 +643,11 @@ export function createServer(dbPath) {
     } catch (err) {
       return json(res, err.statusCode || 500, { error: err.message || "Internal server error" });
     }
-  });
+  };
+}
+
+export function createServer(dbPath) {
+  return http.createServer(createRequestHandler(dbPath));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

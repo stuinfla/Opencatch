@@ -3,9 +3,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { createServer } from "../src/server.mjs";
 
-const tmpDb = path.join(os.tmpdir(), `opencatch-test-${Date.now()}.db`);
+const tmpId = Date.now();
+const tmpDb = path.join(os.tmpdir(), `opencatch-test-${tmpId}.db`);
+const tmpRvf = path.join(os.tmpdir(), `opencatch-test-${tmpId}.rvf`);
+const tmpSona = path.join(os.tmpdir(), `opencatch-test-${tmpId}-sona.json`);
+process.env.OPENCATCH_RVF_PATH = tmpRvf;
+process.env.OPENCATCH_SONA_PATH = tmpSona;
+
+const { createServer } = await import("../src/server.mjs");
+const { closeRvf } = await import("../src/engines/rvfIntelligence.mjs");
 let server;
 let baseUrl;
 let projectId;
@@ -21,9 +28,10 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
-  try { fs.unlinkSync(tmpDb); } catch {}
-  try { fs.unlinkSync(tmpDb + "-wal"); } catch {}
-  try { fs.unlinkSync(tmpDb + "-shm"); } catch {}
+  await closeRvf();
+  for (const f of [tmpDb, tmpDb + "-wal", tmpDb + "-shm", tmpRvf, tmpSona]) {
+    try { fs.unlinkSync(f); } catch {}
+  }
 });
 
 test("1. Health, SDK, and /agents.md endpoints serve cleanly", async () => {

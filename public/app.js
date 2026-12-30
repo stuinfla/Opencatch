@@ -40,13 +40,23 @@ function toast(msg) {
   setTimeout(() => el.classList.add("hidden"), 2600);
 }
 
+const BASE = window.location.pathname === "/opencatch" || window.location.pathname.startsWith("/opencatch/") ? "/opencatch" : "";
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const fullPath = path.startsWith("/") ? `${BASE}${path}` : path;
+  const res = await fetch(fullPath, {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
     body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    const pw = prompt("OpenCatch Dashboard Password:");
+    if (pw) {
+      await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+      return api(path, opts);
+    }
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
@@ -460,7 +470,7 @@ function renderVideos() {
             <button class="btn" id="btnRenderMp4">Render Real MP4 (FFmpeg)</button>
             <button class="btn btn-danger" id="btnArchiveCard">Archive</button>
           </div>
-          ${activeCard.rendered_mp4 ? `<div style="margin-top:10px;"><a class="btn btn-sm btn-sky" href="${esc(activeCard.rendered_mp4)}" target="_blank">▶ Download / Play Rendered 1080x1920 MP4 ↗</a></div>` : ""}
+          ${activeCard.rendered_mp4 ? `<div style="margin-top:10px;"><a class="btn btn-sm btn-sky" href="${esc(BASE + activeCard.rendered_mp4)}" target="_blank" rel="noopener noreferrer">▶ Download / Play Rendered 1080x1920 MP4 ↗</a></div>` : ""}
         ` : `<div class="empty-state">No cards left in deck. Click "+ Generate 20 Fresh Cards".</div>`}
       </div>
     </div>
