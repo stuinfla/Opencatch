@@ -2,19 +2,28 @@
 import { getDb } from "../src/db.mjs";
 import { createServer, onboardProject } from "../src/server.mjs";
 import { runLiveAudit } from "../src/engines/crawler.mjs";
+import { buildMorningExecutiveBrief } from "../src/engines/executiveBrief.mjs";
 
 const [, , cmd, ...args] = process.argv;
 
 async function main() {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-    console.log(`OpenCatch CLI v1.0.0 — Free Multi-Project AI CMO & Organic Growth Engine
+    console.log(`OpenCatch CLI v3.0.0 — Free Self-Learning Multi-Project Growth OS
 
 Usage:
   opencatch serve [port]          Start the OpenCatch dashboard & analytics server (default 4310)
   opencatch add <url> [name]      Crawl a project URL and onboard it into your local portfolio
   opencatch crawl <url>           Run the 60-check Technical SEO, GEO & Conversion audit in terminal
+  opencatch brief                 Print your 60-second Morning Executive Brief across all projects
   opencatch list                  List all projects in your local OpenCatch SQLite portfolio
 `);
+    return;
+  }
+
+  if (cmd === "brief") {
+    const db = getDb();
+    const b = await buildMorningExecutiveBrief(db);
+    console.log(b.markdown);
     return;
   }
 
@@ -22,7 +31,7 @@ Usage:
     const port = Number(args[0] || process.env.PORT || 4310);
     const server = createServer();
     server.listen(port, "127.0.0.1", () => {
-      console.log(`OpenCatch v1.0.0 running at http://127.0.0.1:${port}`);
+      console.log(`OpenCatch v3.0.0 running at http://127.0.0.1:${port}`);
     });
     return;
   }

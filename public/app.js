@@ -42,7 +42,7 @@ function toast(msg) {
 
 const BASE = window.location.pathname === "/opencatch" || window.location.pathname.startsWith("/opencatch/") ? "/opencatch" : "";
 
-async function api(path, opts = {}) {
+async function api(path, opts = {}, retryCount = 0) {
   const fullPath = path.startsWith("/") ? `${BASE}${path}` : path;
   const res = await fetch(fullPath, {
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
@@ -50,11 +50,12 @@ async function api(path, opts = {}) {
     body: opts.body && typeof opts.body !== "string" ? JSON.stringify(opts.body) : opts.body
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) {
+  if (res.status === 401 && retryCount < 3) {
     const pw = prompt("OpenCatch Dashboard Password:");
     if (pw) {
-      await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
-      return api(path, opts);
+      const loginRes = await fetch(`${BASE}/api/auth/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw }) });
+      if (loginRes.ok) return api(path, opts, retryCount + 1);
+      throw new Error("Invalid password");
     }
   }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -114,6 +115,12 @@ function updateSidebarBadges() {
   $("badgeDeck").textContent = String(w.deck.filter(c => c.status === "deck").length);
   $("badgeCatches").textContent = String(w.catches.filter(c => c.status === "pending").length);
   if ($("badgeRvf")) $("badgeRvf").textContent = String(w.intelligence?.rvf?.totalVectors ?? 0);
+  if ($("badgeGeo")) {
+    const gp = w.geoPrompts || [];
+    const avg = gp.length ? Math.round(gp.reduce((a, b) => a + (b.sov_score || 0), 0) / gp.length) : 0;
+    $("badgeGeo").textContent = avg ? `${avg}%` : "—";
+  }
+  if ($("badgeB2b")) $("badgeB2b").textContent = String((w.b2bTriggers || []).filter(t => t.status === "new").length);
 }
 
 function renderEmptyWelcome() {
@@ -139,12 +146,15 @@ function renderActiveTab() {
     overview: renderOverview,
     foundation: renderFoundation,
     audits: renderAudits,
+    geo: renderGeoRadar,
     videos: renderVideos,
     catches: renderCatches,
+    b2b: renderB2bRadar,
     health: renderHealth,
     blog: renderBlog,
     analytics: renderAnalytics,
     intelligence: renderIntelligence,
+    brief: renderMorningBrief,
     chat: renderChat
   };
   (map[state.activeTab] || renderOverview)();
@@ -419,9 +429,22 @@ function renderVideos() {
   $("pageTitle").textContent = "Daily Videos & Slideshows (Unlimited Swipe Deck)";
   $("pageSubtitle").textContent = "Swipe right to Smart-Schedule, edit slides in phone frame, or render real 1080x1920 MP4 locally via FFmpeg.";
   $("topbarActions").innerHTML = `
+    <button class="btn btn-sky btn-sm" id="btnRenderFounder">Render Narrated Founder Video (Live Capture + QR)</button>
     <button class="btn btn-sm" id="btnGen20">+ Generate 20 Fresh Cards</button>
     <button class="btn btn-primary btn-sm" id="btnCustomPost">+ Create Custom Post</button>
   `;
+  $("btnRenderFounder").onclick = async () => {
+    const btn = $("btnRenderFounder");
+    btn.disabled = true;
+    toast("Capturing live site + rendering narrated 1080x1920 MP4 with QR end card…");
+    try {
+      const r = await api(`/api/projects/${project.id}/video-studio/render`, { method: "POST", body: {} });
+      state.lastFounderVideo = r;
+      renderVideos();
+      toast(`Narrated Founder MP4 ready (${r.voiceEngine})!`);
+    } catch (err) { toast(err.message); }
+    finally { btn.disabled = false; }
+  };
   $("btnGen20").onclick = async () => {
     await api(`/api/projects/${project.id}/deck/generate`, { method: "POST", body: { count: 20 } });
     await loadWorkspace();
@@ -471,6 +494,7 @@ function renderVideos() {
             <button class="btn btn-danger" id="btnArchiveCard">Archive</button>
           </div>
           ${activeCard.rendered_mp4 ? `<div style="margin-top:10px;"><a class="btn btn-sm btn-sky" href="${esc(BASE + activeCard.rendered_mp4)}" target="_blank" rel="noopener noreferrer">▶ Download / Play Rendered 1080x1920 MP4 ↗</a></div>` : ""}
+          ${state.lastFounderVideo ? `<div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);"><div style="font-size:12px;margin-bottom:6px;"><strong>Latest Narrated Founder Video (${esc(state.lastFounderVideo.voiceEngine)}):</strong> <a href="${esc(BASE + state.lastFounderVideo.rendered_mp4)}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);">Download MP4 ↗</a></div><video controls src="${esc(BASE + state.lastFounderVideo.rendered_mp4)}" style="width:220px;border-radius:10px;border:1px solid var(--border);"></video></div>` : ""}
         ` : `<div class="empty-state">No cards left in deck. Click "+ Generate 20 Fresh Cards".</div>`}
       </div>
     </div>
@@ -483,7 +507,7 @@ function renderVideos() {
             <div>
               <strong>${esc(c.hook)}</strong>
               <div style="font-size:12px;color:var(--muted);">${esc(c.scheduled_at)} · TikTok, IG, YouTube, FB</div>
-              ${c.rendered_mp4 ? `<a href="${esc(c.rendered_mp4)}" target="_blank" style="font-size:12px;color:var(--sky);">Download MP4 ↗</a>` : ""}
+              ${c.rendered_mp4 ? `<a href="${esc(BASE + c.rendered_mp4)}" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:var(--sky);">Download MP4 ↗</a>` : ""}
             </div>
             <div style="display:flex;gap:6px;">
               <button class="btn btn-sm" data-edit-card="${c.id}">Edit</button>
@@ -858,6 +882,43 @@ function renderAnalytics() {
       </div>
     </div>
 
+    <div class="grid-2" style="margin-bottom:18px;">
+      <div class="card">
+        <div class="card-title">
+          <span>Stripe Revenue Attribution (Live Webhook)</span>
+          <span class="pill pill-green">$${(state.workspace.revenue?.totalRevenueUsd || 0).toLocaleString()} · ${state.workspace.revenue?.orders || 0} orders</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">Point Stripe webhooks to <code>${esc(origin)}/api/webhooks/stripe</code> (set <code>STRIPE_WEBHOOK_SECRET</code> for HMAC verification).</div>
+        <table>
+          <thead><tr><th>Channel</th><th>Orders</th><th>Revenue</th></tr></thead>
+          <tbody>
+            ${(state.workspace.revenue?.byChannel || []).map(c => `<tr><td><strong>${esc(c.channel)}</strong></td><td>${c.orders}</td><td>$${(c.revenue_cents / 100).toFixed(2)}</td></tr>`).join("") || `<tr><td colspan="3" style="color:var(--muted);">No Stripe orders ingested yet.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>SONA Multi-Armed Bandit A/B Hero Lab</span>
+          <button class="btn btn-sm btn-primary" id="btnSimAb">Simulate Bandit Conversion</button>
+        </div>
+        ${(state.workspace.experiments || []).map(exp => {
+          const vars = JSON.parse(exp.variants_json || "[]");
+          return `
+            <div style="margin-bottom:10px;">
+              <div style="font-weight:700;margin-bottom:6px;">${esc(exp.name)} ${exp.winner_variant ? `<span class="pill pill-green">Leader: Variant ${esc(exp.winner_variant)}</span>` : ""}</div>
+              <table>
+                <thead><tr><th>Var</th><th>Label</th><th>Impr</th><th>Conv</th><th>Rev</th></tr></thead>
+                <tbody>
+                  ${vars.map(v => `<tr><td><strong>${esc(v.id)}</strong></td><td>${esc(v.label)}</td><td>${v.impressions}</td><td>${v.conversions}</td><td>$${((v.revenue_cents || 0) / 100).toFixed(0)}</td></tr>`).join("")}
+                </tbody>
+              </table>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <div class="card-title"><span>Identified Users &amp; Journeys (${analytics.persons.length})</span></div>
@@ -876,6 +937,285 @@ function renderAnalytics() {
     </div>
   `;
   $("btnCopySdk2").onclick = () => copyText(installPrompt, "1-Prompt SDK install copied!");
+  if ($("btnSimAb")) {
+    $("btnSimAb").onclick = async () => {
+      try {
+        const r = await api(`/api/projects/${project.id}/experiments/hero_headline/simulate`, { method: "POST" });
+        await loadWorkspace();
+        toast(`SONA Bandit assigned Variant ${r.assigned.variant} & recorded conversion!`);
+      } catch (err) { toast(err.message); }
+    };
+  }
+}
+
+function renderGeoRadar() {
+  const { project, geoPrompts = [], llmsBlock = "" } = state.workspace;
+  const avgSov = geoPrompts.length ? Math.round(geoPrompts.reduce((a, b) => a + (b.sov_score || 0), 0) / geoPrompts.length) : 0;
+
+  $("pageTitle").textContent = "GEO Citation Readiness Radar (AI Search Prep)";
+  $("pageSubtitle").textContent = "Scores real technical crawlability + content coverage for buyer prompts and generates valid FAQPage JSON-LD & /llms.txt blocks.";
+  $("topbarActions").innerHTML = `
+    <button class="btn btn-sky btn-sm" id="btnCopyLlms">Copy /llms.txt Block</button>
+    <button class="btn btn-primary btn-sm" id="btnRunGeoRadar">Run Live GEO Scan</button>
+  `;
+  $("btnCopyLlms").onclick = () => copyText(llmsBlock, "/llms.txt citation block copied!");
+  $("btnRunGeoRadar").onclick = async () => {
+    try {
+      await api(`/api/projects/${project.id}/geo-radar/scan`, { method: "POST" });
+      await loadWorkspace();
+      toast("GEO Share-of-Voice scan complete!");
+    } catch (err) { toast(err.message); }
+  };
+
+  $("contentArea").innerHTML = `
+    <div class="grid-3">
+      <div class="card"><div class="kpi-label">Avg AI Citation Readiness</div><div class="kpi-val">${avgSov}%</div><div style="font-size:12px;color:var(--muted);">Grounded in robots.txt + schema + RVF HNSW</div></div>
+      <div class="card"><div class="kpi-label">Tracked Buyer Prompts</div><div class="kpi-val">${geoPrompts.length}</div><div style="font-size:12px;color:var(--muted);">Add any buyer question below</div></div>
+      <div class="card"><div class="kpi-label">Direct-Answer Coverage</div><div class="kpi-val">${geoPrompts.filter(p => p.has_direct_answer).length}/${geoPrompts.length}</div><div style="font-size:12px;color:var(--muted);">Prompts with verified FAQ + semantic match</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <form id="addGeoPromptForm" style="display:flex;gap:8px;">
+        <input type="text" name="prompt" placeholder="Add a real buyer prompt (e.g. 'How do NYC co-op boards catch illegal Airbnb rentals?')" required />
+        <button class="btn btn-primary" type="submit">Track &amp; Score</button>
+      </form>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title"><span>Buyer Prompt Share-of-Voice Matrix</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Buyer Prompt</th><th>Readiness</th><th>Content Match</th><th>Live AI Probe</th><th>Gaps to #1 Citation</th><th>Action</th></tr></thead>
+          <tbody>
+            ${geoPrompts.map(p => `
+              <tr>
+                <td><strong>${esc(p.prompt)}</strong></td>
+                <td><span class="pill ${p.sov_score >= 80 ? "pill-green" : p.sov_score >= 60 ? "pill-amber" : "pill-red"}">${p.sov_score}%</span></td>
+                <td>${p.rvf_similarity}%</td>
+                <td><span class="pill">untested (local)</span></td>
+                <td style="color:var(--muted);font-size:12px;">${esc(p.missing_block || "Run scan")}</td>
+                <td>
+                  <button class="btn btn-sm" data-copy-geo="${p.id}">Copy FAQPage JSON-LD</button>
+                  <button class="btn btn-sm btn-danger" data-del-geo="${p.id}" style="margin-left:4px;">✕</button>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Ready-to-Publish /llms.txt Citation Block</span></div>
+      <div class="code-box">${esc(llmsBlock)}</div>
+    </div>
+  `;
+
+  $("addGeoPromptForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const prompt = new FormData(e.target).get("prompt");
+    try {
+      await api(`/api/projects/${project.id}/geo-radar/prompts`, { method: "POST", body: { prompt } });
+      await loadWorkspace();
+      toast("Buyer prompt added & scored!");
+    } catch (err) { toast(err.message); }
+  };
+  document.querySelectorAll("[data-copy-geo]").forEach(btn => btn.onclick = () => {
+    const row = geoPrompts.find(p => p.id === Number(btn.dataset.copyGeo));
+    if (row) copyText(row.suggested_snippet || "", "FAQPage JSON-LD snippet copied!");
+  });
+  document.querySelectorAll("[data-del-geo]").forEach(btn => btn.onclick = async () => {
+    try {
+      await api(`/api/projects/${project.id}/geo-radar/prompts/${btn.dataset.delGeo}`, { method: "DELETE" });
+      await loadWorkspace();
+      toast("Prompt removed");
+    } catch (err) { toast(err.message); }
+  });
+}
+
+function renderB2bRadar() {
+  const { project, b2bTriggers = [], competitors = [] } = state.workspace;
+  $("pageTitle").textContent = "B2B Buyer Trigger Radar & Live Competitor Diffing";
+  $("pageSubtitle").textContent = "Live NYC Open Data / HN buyer triggers with personalized outreach + automated competitor pricing & page diff tracking.";
+  $("topbarActions").innerHTML = `
+    <button class="btn btn-sky btn-sm" id="btnScanB2b">Scan Live B2B Triggers</button>
+    <button class="btn btn-primary btn-sm" id="btnRescanComps">Re-Scan All Competitors</button>
+  `;
+  $("btnScanB2b").onclick = async () => {
+    toast("Scanning live NYC Open Data & HN buyer triggers…");
+    try {
+      const r = await api(`/api/projects/${project.id}/b2b-triggers/scan`, { method: "POST" });
+      await loadWorkspace();
+      const errNote = r.errors?.length ? ` (${r.errors.length} source warning: ${r.errors[0]})` : "";
+      toast(`Scanned ${r.scanned} live triggers (${r.added} new)${errNote}`);
+    } catch (err) { toast(err.message); }
+  };
+  $("btnRescanComps").onclick = async () => {
+    toast("Checking live competitor titles, H1s, pricing & sitemaps…");
+    try {
+      const r = await api(`/api/projects/${project.id}/competitors/scan`, { method: "POST" });
+      const failed = (r.results || []).filter(x => x.error).length;
+      await loadWorkspace();
+      toast(failed ? `Competitor scan done (${failed} failed; prior baselines preserved)` : "Competitor diff scan complete!");
+    } catch (err) { toast(err.message); }
+  };
+
+  $("contentArea").innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-title"><span>Live Competitor Watchlist (${competitors.length})</span></div>
+      <form id="addCompForm" style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+        <input type="text" name="name" placeholder="Competitor Name" style="max-width:200px;" />
+        <input type="text" name="url" placeholder="https://competitor.com" style="flex:1;min-width:220px;" required />
+        <button class="btn btn-primary" type="submit">Watch &amp; Snapshot</button>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Competitor</th><th>Detected Pricing</th><th>Sitemap Pages</th><th>Latest Diff</th><th>Counter-Angle</th></tr></thead>
+          <tbody>
+            ${competitors.map(c => `
+              <tr>
+                <td><a href="${esc(safeUrl(c.url))}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);font-weight:700;">${esc(c.name)} ↗</a></td>
+                <td>${esc(c.last_pricing)}</td>
+                <td>${c.sitemap_count}</td>
+                <td><span class="pill ${c.last_diff.includes("changed") ? "pill-amber" : "pill-green"}">${esc(c.last_diff)}</span></td>
+                <td style="font-size:12px;color:var(--muted);">${esc(c.counter_angle)} <button class="btn btn-sm btn-danger" data-del-comp="${c.id}" style="margin-left:6px;">✕</button></td>
+              </tr>
+            `).join("") || `<tr><td colspan="5" style="color:var(--muted);">Add a competitor URL above to start live pricing &amp; changelog diffing.</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>B2B Buyer Triggers &amp; Personalized Outreach (${b2bTriggers.length})</span></div>
+      ${b2bTriggers.map(t => `
+        <div style="padding:12px 0;border-bottom:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <div>
+              <span class="pill pill-sky">${esc(t.source)}</span>
+              <strong style="margin-left:6px;">${esc(t.entity_name)}</strong>
+              <span class="pill pill-green" style="margin-left:6px;">Match ${t.relevance_score}%</span>
+              <span class="pill" style="margin-left:6px;">${esc(t.status)}</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${t.signal_url ? `<a href="${esc(safeUrl(t.signal_url))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Source ↗</a>` : ""}
+              <a href="${esc(safeUrl(t.custom_link))}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Tracked Link ↗</a>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${esc(t.signal_summary)}</div>
+          <textarea rows="4" data-outreach="${t.id}" style="margin-bottom:8px;">${esc(t.outreach_draft)}</textarea>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-primary" data-copy-outreach="${t.id}">Copy Email</button>
+            <button class="btn btn-sm btn-sky" data-save-trigger="${t.id}:sent">Mark Sent</button>
+            <button class="btn btn-sm btn-ghost" data-save-trigger="${t.id}:archived">Archive</button>
+          </div>
+        </div>
+      `).join("") || `<div style="color:var(--muted);">Click "Scan Live B2B Triggers" above to pull live NYC Open Data / HN buyer signals.</div>`}
+    </div>
+  `;
+
+  $("addCompForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api(`/api/projects/${project.id}/competitors`, { method: "POST", body: { name: fd.get("name"), url: fd.get("url") } });
+      await loadWorkspace();
+      toast("Competitor baseline captured!");
+    } catch (err) { toast(err.message); }
+  };
+  document.querySelectorAll("[data-copy-outreach]").forEach(b => b.onclick = () => {
+    const ta = document.querySelector(`[data-outreach="${b.dataset.copyOutreach}"]`);
+    copyText(ta?.value || "", "Personalized outreach email copied!");
+  });
+  document.querySelectorAll("[data-save-trigger]").forEach(b => b.onclick = async () => {
+    const [tid, status] = b.dataset.saveTrigger.split(":");
+    const ta = document.querySelector(`[data-outreach="${tid}"]`);
+    try {
+      await api(`/api/projects/${project.id}/b2b-triggers/${tid}`, { method: "PATCH", body: { status, outreach_draft: ta?.value } });
+      await loadWorkspace();
+      toast(`Trigger marked ${status}`);
+    } catch (err) { toast(err.message); }
+  });
+  document.querySelectorAll("[data-del-comp]").forEach(b => b.onclick = async () => {
+    try {
+      await api(`/api/projects/${project.id}/competitors/${b.dataset.delComp}`, { method: "DELETE" });
+      await loadWorkspace();
+      toast("Competitor removed");
+    } catch (err) { toast(err.message); }
+  });
+}
+
+async function renderMorningBrief() {
+  const { project, fixPrs = [] } = state.workspace;
+  $("pageTitle").textContent = "60-Second Morning Executive Brief & Fix PR Builder";
+  $("pageSubtitle").textContent = "Portfolio-wide 24h deltas across all projects + shell-safe copy-paste PR plans.";
+  $("topbarActions").innerHTML = `<button class="btn btn-primary btn-sm" id="btnGenFixPr">Generate Fix PR Plan</button>`;
+
+  let briefData = null;
+  let briefError = "";
+  try { briefData = await api("/api/brief"); } catch (err) { briefError = err.message; }
+  if (state.activeTab !== "brief") return;
+
+  $("contentArea").innerHTML = `
+    <div class="card" style="margin-bottom:18px;">
+      <div class="card-title">
+        <span>Portfolio Morning Brief (${briefData?.totals?.projects || 0} Projects)</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" id="btnValidateSocial">Validate Brief for LinkedIn</button>
+          <button class="btn btn-sm" id="btnCopyBrief">Copy Brief</button>
+        </div>
+      </div>
+      ${briefError ? `<div style="color:#f87171;margin-bottom:10px;">Error loading brief: ${esc(briefError)}</div>` : ""}
+      <div class="grid-4" style="margin-bottom:12px;">
+        <div class="card"><div class="kpi-label">Visitors (+24h)</div><div class="kpi-val">${briefData?.totals?.totalVisitors || 0} <span style="font-size:13px;color:#34d399;">+${briefData?.totals?.totalVisitors24h || 0}</span></div></div>
+        <div class="card"><div class="kpi-label">Stripe Rev (+24h)</div><div class="kpi-val" style="color:#34d399;">$${briefData?.totals?.totalRevenueUsd || 0} <span style="font-size:13px;">+$${briefData?.totals?.totalRevenue24hUsd || 0}</span></div></div>
+        <div class="card"><div class="kpi-label">Pending Catches</div><div class="kpi-val">${briefData?.totals?.totalPendingCatches || 0}</div></div>
+        <div class="card"><div class="kpi-label">RVF / SONA</div><div class="kpi-val">${briefData?.totals?.rvfVectors || 0} <span style="font-size:13px;color:var(--muted)">vec</span></div></div>
+      </div>
+      <div class="code-box">${esc(briefData?.markdown || briefError || "Unavailable")}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>Safe Fix Plan &amp; Copy-Paste PR Builder (${fixPrs.length})</span></div>
+      <form id="autoPrForm" style="display:flex;gap:8px;margin-bottom:14px;">
+        <input type="text" id="prRepoInput" name="repo_path" placeholder="Optional local repo path (e.g. /Users/stuartkerr/Code/rentalwatchnyc-site)" />
+        <button class="btn btn-primary" type="submit">Generate Safe PR Plan</button>
+      </form>
+      ${fixPrs.map(pr => `
+        <div style="margin-bottom:14px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+            <strong>${esc(pr.title)}</strong>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="pill pill-green">${esc(pr.branch_name)}</span>
+              <button class="btn btn-sm" data-copy-pr="${pr.id}">Copy Plan</button>
+            </div>
+          </div>
+          <div class="code-box">${esc(pr.patch_plan)}</div>
+        </div>
+      `).join("") || `<div style="color:var(--muted);">Generate a safe branch-first PR plan from your latest live audit.</div>`}
+    </div>
+  `;
+
+  $("btnCopyBrief").onclick = () => copyText(briefData?.markdown || "", "Morning Executive Brief copied!");
+  $("btnValidateSocial").onclick = async () => {
+    try {
+      const r = await api(`/api/projects/${project.id}/social-publish/validate`, { method: "POST", body: { platform: "linkedin", text: briefData?.markdown || project.name } });
+      toast(`social-publish (${r.mode}): ${r.message || r.output || "Validated"}`);
+    } catch (err) { toast(err.message); }
+  };
+  document.querySelectorAll("[data-copy-pr]").forEach(btn => btn.onclick = () => {
+    const row = fixPrs.find(x => x.id === Number(btn.dataset.copyPr));
+    if (row) copyText(row.patch_plan || "", "PR plan copied!");
+  });
+  const genPr = async (repoPath = "") => {
+    try {
+      await api(`/api/projects/${project.id}/auto-pr/generate`, { method: "POST", body: { repo_path: repoPath } });
+      await loadWorkspace();
+      toast("Safe Fix PR plan generated!");
+    } catch (err) { toast(err.message); }
+  };
+  $("btnGenFixPr").onclick = () => genPr($("prRepoInput")?.value || "");
+  $("autoPrForm").onsubmit = (e) => { e.preventDefault(); genPr($("prRepoInput")?.value || ""); };
 }
 
 function renderIntelligence() {

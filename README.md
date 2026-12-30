@@ -1,11 +1,11 @@
 Created: 2026-12-30 11:30:00 EST
-Updated: 2026-12-30 16:58:00 EST
+Updated: 2026-12-30 18:05:00 EST
 Status: Accepted
 Reconciled to code: 2026-12-30
 
-# OpenCatch v2.0.0 — Free, Self-Hosted Multi-Project AI CMO (RuVector RVF + SONA + AgentDB)
+# OpenCatch v3.0.0 — Self-Learning Multi-Project Growth OS (RuVector RVF + SONA + GEO Radar + Revenue A/B)
 
-**OpenCatch v2.0.0** is a 100% free, local-first, self-learning multi-project organic growth OS built from an evidence-backed **REA (Reverse Engineer Anything)** reverse engineering of [heycatch.ai](https://heycatch.ai) and upgraded with **RuVector (`@ruvector/rvf` HNSW)**, **SONA closed-loop self-learning**, and **AgentDB** cross-project pattern promotion — at **$0/month** across unlimited projects.
+**OpenCatch v3.0.0** is a 100% free, local-first, self-learning multi-project Growth OS built from an evidence-backed **REA (Reverse Engineer Anything)** reverse engineering of [heycatch.ai](https://heycatch.ai) and upgraded far beyond HeyCatch with **RuVector (`@ruvector/rvf` HNSW)**, **SONA Multi-Armed Bandit A/B**, **Stripe Revenue Attribution**, **GEO Share-of-Voice Radar**, **Narrated Founder Video Studio (Live Capture + QR)**, **B2B Buyer Trigger Radar**, **Live Competitor Diffing**, **Autonomous Safe Fix PR Plans**, and a **60-Second Morning Executive Brief** — at **$0/month** across unlimited projects.
 
 ## Quick Start
 
@@ -38,3 +38,4 @@ node bin/opencatch.mjs list
 - [REA Reverse Engineering Report](docs/REA-REVERSE-ENGINEERING-REPORT.md)
 - [ADR-001: OpenCatch Architecture](docs/ADR-001-opencatch-architecture.md)
 - [ADR-002: RuVector RVF + SONA Self-Learning Upgrade](docs/ADR-002-ruvector-sona-upgrade.md)
+- [ADR-003: OpenCatch v3.0.0 Full Autonomous Growth OS](docs/ADR-003-opencatch-v3-growth-os.md)

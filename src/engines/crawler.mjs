@@ -1,4 +1,6 @@
-const UA = "OpenCatchBot/1.0 (+https://github.com/opencatch; Mozilla/5.0 compatible)";
+import { safeFetchPublic } from "./safeFetch.mjs";
+
+const UA = "OpenCatchBot/3.0 (+https://github.com/stuinfla/Opencatch; Mozilla/5.0 compatible)";
 
 function decodeEntities(str) {
   return String(str || "")
@@ -10,40 +12,8 @@ function decodeEntities(str) {
     .replace(/&nbsp;/g, " ");
 }
 
-function isBlockedHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
-  return h === "localhost" || h === "::1" || h.startsWith("127.") || h.startsWith("10.") || h.startsWith("169.254.") || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
-}
-
 async function safeFetch(url, timeoutMs = 8000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const start = Date.now();
-  try {
-    const parsed = new URL(url);
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || isBlockedHost(parsed.hostname)) {
-      return { ok: false, status: 0, url, headers: {}, text: "", elapsedMs: 0, bytes: 0, error: "Blocked host or scheme" };
-    }
-    const res = await fetch(url, {
-      headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml,text/plain,*/*" },
-      redirect: "follow",
-      signal: controller.signal
-    });
-    const text = (await res.text()).slice(0, 2_000_000);
-    return {
-      ok: res.ok,
-      status: res.status,
-      url: res.url,
-      headers: Object.fromEntries(res.headers.entries()),
-      text,
-      elapsedMs: Date.now() - start,
-      bytes: Buffer.byteLength(text, "utf8")
-    };
-  } catch (err) {
-    return { ok: false, status: 0, url, headers: {}, text: "", elapsedMs: Date.now() - start, bytes: 0, error: err.message };
-  } finally {
-    clearTimeout(timer);
-  }
+  return safeFetchPublic(url, { timeoutMs, maxBytes: 2_000_000, userAgent: UA });
 }
 
 export function extractHtmlFacts(html, finalUrl) {
@@ -168,13 +138,13 @@ export async function runLiveAudit(rawUrl, options = {}) {
   }
 
   const aiBotsAllowed = (bot) => {
-    if (!robotsTxt) return true;
+    if (!homeRes.ok || !robotsRes.ok || !robotsTxt.trim()) return false;
     const sections = robotsTxt.split(/(?=^User-Agent:)/im);
     const botRe = new RegExp(`^User-Agent:\\s*${bot}\\b`, "im");
     const specific = sections.find(s => botRe.test(s));
     const wildcard = sections.find(s => /^User-Agent:\s*\*\s*$/im.test(s));
     const target = specific || wildcard;
-    if (!target) return true;
+    if (!target) return false;
     return !/^Disallow:\s*\/\s*$/im.test(target);
   };
 

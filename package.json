@@ -1,7 +1,7 @@
 {
   "name": "opencatch",
-  "version": "2.0.0",
-  "description": "Free, self-hosted, multi-project AI CMO & organic growth OS powered by RuVector RVF HNSW, SONA self-learning, and AgentDB.",
+  "version": "3.0.0",
+  "description": "Free, self-hosted, self-learning multi-project Growth OS powered by RuVector RVF, SONA Bandit A/B, Stripe revenue attribution, GEO Radar, B2B Triggers, Competitor Radar & Narrated Video Studio.",
   "type": "module",
   "main": "src/server.mjs",
   "bin": {
