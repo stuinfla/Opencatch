@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenCatch v1.0.0 — Free Multi-Project AI CMO &amp; Organic Growth OS</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">OC</div>
+        <div>
+          <div class="brand-name">OpenCatch <span class="ver-pill">v1.0.0</span></div>
+          <div class="brand-sub">$0/mo · Unlimited Projects</div>
+        </div>
+      </div>
+
+      <div class="project-switcher">
+        <label class="micro-label" for="projectSelect">ACTIVE PROJECT</label>
+        <select id="projectSelect" class="select-input"></select>
+        <button id="btnAddProject" class="btn btn-primary btn-full">+ Add Project from URL</button>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-tab="overview"><span>Get Started &amp; Tasks</span><span class="nav-badge" id="badgeTasks">0/6</span></button>
+        <button class="nav-item" data-tab="foundation"><span>Foundation &amp; Brief</span></button>
+        <button class="nav-item" data-tab="audits"><span>Website &amp; SEO/GEO</span><span class="nav-badge" id="badgeScore">—</span></button>
+        <button class="nav-item" data-tab="videos"><span>Videos &amp; Slideshows</span><span class="nav-badge" id="badgeDeck">0</span></button>
+        <button class="nav-item" data-tab="catches"><span>Catches (Community)</span><span class="nav-badge" id="badgeCatches">0</span></button>
+        <button class="nav-item" data-tab="health"><span>Account Health (8)</span></button>
+        <button class="nav-item" data-tab="blog"><span>SEO/GEO Blog</span></button>
+        <button class="nav-item" data-tab="analytics"><span>Analytics &amp; SDK</span></button>
+        <button class="nav-item" data-tab="chat"><span>AI CMO Chat</span></button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-dot-row"><span class="dot-live"></span> Local SQLite · Zero SaaS Fees</div>
+        <a href="/agents.md" target="_blank" class="footer-link">View /agents.md SDK Guide ↗</a>
+      </div>
+    </aside>
+
+    <main class="main-stage">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle" class="page-title">Get Started &amp; Tasks</h1>
+          <div id="pageSubtitle" class="page-sub">Select or add a project to start your organic growth loop.</div>
+        </div>
+        <div class="topbar-actions" id="topbarActions"></div>
+      </header>
+
+      <section id="contentArea" class="content-area">
+        <div class="empty-state">Loading OpenCatch workspace…</div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Add Project Modal -->
+  <div id="modalOverlay" class="modal-overlay hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Add a Project (1-Link Instant Research)</h2>
+        <button id="btnCloseModal" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <form id="addProjectForm" class="form-grid">
+        <label>
+          <span>Website, App Store, or Product URL *</span>
+          <input type="text" name="url" placeholder="https://yourproduct.com" required />
+        </label>
+        <label>
+          <span>Project Name (optional — auto-detected from site)</span>
+          <input type="text" name="name" placeholder="Leave blank to infer from title" />
+        </label>
+        <div class="form-row-2">
+          <label>
+            <span>Market Language (25 supported)</span>
+            <select name="language" id="modalLangSelect"></select>
+          </label>
+          <label>
+            <span>Category</span>
+            <select name="category">
+              <option>SaaS</option>
+              <option>Consumer App</option>
+              <option>Developer Tool</option>
+              <option>AI Product</option>
+              <option>Marketplace</option>
+              <option>Service / Agency</option>
+            </select>
+          </label>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" name="exact_path" />
+          <span>Analyze this exact page only (for gumroad.com/you or sub-path products)</span>
+        </label>
+        <label>
+          <span>Pricing &amp; Offer (optional)</span>
+          <input type="text" name="pricing" placeholder="e.g. Free starter, $29/mo Pro" />
+        </label>
+        <label>
+          <span>Brand Voice &amp; Founder Story (optional)</span>
+          <textarea name="founder_story" rows="3" placeholder="Why you built it and how you talk to customers..."></textarea>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btnCancelModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" id="btnSubmitProject" class="btn btn-primary">Crawl &amp; Build Workspace</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Slide Editor Modal -->
+  <div id="editorOverlay" class="modal-overlay hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2>Video &amp; Slideshow Phone-Frame Editor</h2>
+        <button id="btnCloseEditor" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div id="editorBody" class="editor-layout"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

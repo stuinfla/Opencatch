@@ -1,0 +1,17 @@
+# Local runtime data & rendered videos
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local agent memory & tooling (keep out of public repo)
+.swarm/
+.claude-flow/
+.claude/
+.mcp.json
+CLAUDE.md
+
+# OS / Node
+.DS_Store
+node_modules/
+npm-debug.log*

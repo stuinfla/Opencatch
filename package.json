@@ -1,0 +1,19 @@
+{
+  "name": "opencatch",
+  "version": "1.0.0",
+  "description": "Free, self-hosted, multi-project AI CMO & organic growth engine — clean-room reverse-engineered and upgraded from HeyCatch.",
+  "type": "module",
+  "main": "src/server.mjs",
+  "bin": {
+    "opencatch": "bin/opencatch.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT"
+}

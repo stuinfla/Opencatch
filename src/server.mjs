@@ -1,0 +1,542 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getDb, generateProjectKey, slugify, createDefaultShortLinks } from "./db.mjs";
+import { runLiveAudit } from "./engines/crawler.mjs";
+import { generateFoundation, buildTasks30, SUPPORTED_LANGUAGES } from "./engines/foundation.mjs";
+import { seedCommunityTargets, scanLiveConversations, autoSwapTargets } from "./engines/community.mjs";
+import { seedAccountHealth, auditRedditLive, updatePlatformHealth } from "./engines/accountHealth.mjs";
+import { generateDailyDeck, pickSmartScheduleSlot, renderSlideshowMp4 } from "./engines/contentDeck.mjs";
+import { seedBlogCalendar, buildSeoGeoArticle } from "./engines/blogEngine.mjs";
+import { ingestEvent, getAnalyticsOverview, getUserJourney } from "./engines/analytics.mjs";
+import { answerCmoQuestion } from "./engines/cmoChat.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+const PUBLIC_DIR = path.join(ROOT, "public");
+const SDK_DIR = path.join(ROOT, "sdk");
+const RENDERS_DIR = path.join(ROOT, "data/renders");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".mp4": "video/mp4",
+  ".md": "text/markdown; charset=utf-8"
+};
+
+function json(res, status, data, allowCors = false) {
+  const body = JSON.stringify(data);
+  const headers = { "Content-Type": "application/json; charset=utf-8" };
+  if (allowCors) {
+    headers["Access-Control-Allow-Origin"] = "*";
+    headers["Access-Control-Allow-Headers"] = "Content-Type, X-OpenCatch-Session-Id, X-OpenCatch-Distinct-Id";
+    headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+  }
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+async function readBody(req, maxBytes = 2 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const c of req) {
+    total += c.length;
+    if (total > maxBytes) throw Object.assign(new Error("Request body too large"), { statusCode: 413 });
+    chunks.push(c);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch {
+    throw Object.assign(new Error("Invalid JSON body"), { statusCode: 400 });
+  }
+}
+
+function assertSafeHttpUrl(raw) {
+  const u = new URL(String(raw || "").trim());
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw Object.assign(new Error("Only http:// and https:// URLs are allowed"), { statusCode: 400 });
+  }
+  return u.toString();
+}
+
+function serveFile(res, filePath) {
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    return res.end("Not found");
+  }
+  const ext = path.extname(filePath);
+  res.writeHead(200, {
+    "Content-Type": MIME[ext] || "application/octet-stream",
+    "Access-Control-Allow-Origin": "*"
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+export async function onboardProject(db, input) {
+  const rawUrl = String(input.url || "").trim();
+  if (!rawUrl) throw new Error("Project URL is required");
+  const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : "https://" + rawUrl;
+  const crawl = await runLiveAudit(url, { exactPath: Boolean(input.exact_path) });
+
+  const inferredName = (input.name || "").trim() || crawl.facts.title?.split(/[|\-–—:]/)[0]?.trim() || new URL(url).hostname.replace(/^www\./, "");
+  let slug = slugify(inferredName);
+  if (db.prepare("SELECT id FROM projects WHERE slug = ?").get(slug)) {
+    slug = `${slug}-${Date.now().toString(36).slice(-4)}`;
+  }
+
+  const projectKey = generateProjectKey();
+  const info = db.prepare(`
+    INSERT INTO projects (slug, name, url, exact_path, app_store_url, language, category, pricing, founder_story, brand_voice, project_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    slug,
+    inferredName,
+    url,
+    input.exact_path ? 1 : 0,
+    input.app_store_url || "",
+    input.language || "English",
+    input.category || "SaaS",
+    input.pricing || "",
+    input.founder_story || "",
+    input.brand_voice || "Direct, practical founder voice — zero hype, concrete proof, helpful first.",
+    projectKey
+  );
+  const project = db.prepare("SELECT * FROM projects WHERE id = ?").get(Number(info.lastInsertRowid));
+
+  // Save initial live audit
+  db.prepare(`
+    INSERT INTO audits (project_id, audit_type, target_url, score, pages_crawled, checks_passed, checks_total, checks_json, fixes_json, ai_prompt)
+    VALUES (?, 'full_site', ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    project.id, crawl.finalUrl, crawl.score, crawl.pagesCrawled,
+    crawl.checksPassed, crawl.checksTotal, JSON.stringify(crawl.checks),
+    JSON.stringify(crawl.fixes), crawl.aiPrompt
+  );
+
+  // Save Foundation docs
+  const foundation = generateFoundation(project, crawl);
+  const docStmt = db.prepare(`
+    INSERT OR REPLACE INTO foundation_docs (project_id, doc_type, summary_cards_json, structured_json, markdown, updated_at)
+    VALUES (?, ?, ?, ?, ?, datetime('now'))
+  `);
+  for (const doc of [foundation.productBrief, foundation.audience, foundation.competitors, foundation.launchPlan]) {
+    docStmt.run(project.id, doc.doc_type, JSON.stringify(doc.summary_cards), JSON.stringify(doc.structured), doc.markdown);
+  }
+
+  // Save Tasks 3.0
+  const taskStmt = db.prepare(`
+    INSERT INTO tasks (project_id, phase, title, description, steps_json, action_tab, priority, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'todo')
+  `);
+  for (const t of buildTasks30(project.name)) {
+    taskStmt.run(project.id, t.phase, t.title, t.description, JSON.stringify(t.steps), t.action_tab, t.priority);
+  }
+
+  // Seed Short Links, Account Health, Community Targets, Daily 20-Card Deck, and 7-Day Blog Calendar
+  createDefaultShortLinks(db, project.id, url);
+  seedAccountHealth(db, project);
+  seedCommunityTargets(db, project.id, foundation.keywords);
+  generateDailyDeck(db, project, 20);
+  seedBlogCalendar(db, project, foundation.keywords);
+
+  return { project, crawl };
+}
+
+function buildAgentsMd(origin) {
+  return `# OpenCatch — 1-Prompt Agent Install Guide
+
+You are installing the **OpenCatch** free first-party analytics & short-link SDK into this project.
+You need the project's \`projectKey\` (\`ock_pk_...\`) from the OpenCatch Analytics tab.
+
+## 1. Browser Install (Zero Build or Any Framework)
+Add this module import in your root client entry file (runs on every page, before router 404):
+
+\`\`\`html
+<script type="module">
+  import { analytics } from "${origin}/sdk/opencatch.js";
+  analytics.init({
+    projectKey: "ock_pk_REPLACE_WITH_YOUR_KEY",
+    apiHost: "${origin}",
+    site: "app" // use "landing" for marketing-only sites
+  });
+</script>
+\`\`\`
+
+## 2. Identify Signed-In Users
+Call once after sign-in with your stable internal user ID:
+\`\`\`js
+analytics.setIdentity(user.id, { email: user.email, name: user.name, plan: user.plan }, { signup_date: user.createdAt });
+\`\`\`
+
+## 3. Track Business Outcomes
+\`\`\`js
+analytics.trackEvent("signup", { method: "email" });
+analytics.trackEvent("payment_succeeded", { plan: "pro", amount: 49 });
+\`\`\`
+
+## 4. Built-In Short Links
+Any visit to \`/t\` (TikTok), \`/i\` (Instagram), \`/r\` (Reddit), \`/x\` (X), \`/y\` (YouTube), \`/l\` (LinkedIn) automatically redirects to \`/?utm_source=...&utm_campaign=opencatch\` and records attribution!
+`;
+}
+
+export function createServer(dbPath) {
+  const db = getDb(dbPath);
+
+  return http.createServer(async (req, res) => {
+    try {
+      const rawReqUrl = String(req.url || "/");
+      if (!rawReqUrl.startsWith("/") || rawReqUrl.startsWith("//")) {
+        return json(res, 400, { error: "Invalid request URL" });
+      }
+      const hostHeader = String(req.headers.host || "127.0.0.1:4310").replace(/[^\w.:-]/g, "");
+      const urlObj = new URL(rawReqUrl, `http://${hostHeader}`);
+      const pathname = urlObj.pathname;
+      const origin = `${urlObj.protocol}//${urlObj.host}`;
+
+      if (req.method === "OPTIONS") {
+        const isPublic = pathname === "/api/ingest" || pathname.startsWith("/sdk/") || pathname === "/agents.md";
+        return json(res, 204, {}, isPublic);
+      }
+
+      // Same-origin guard for mutating dashboard API calls (excludes public /api/ingest)
+      if (pathname.startsWith("/api/") && pathname !== "/api/ingest" && req.headers.origin) {
+        if (req.headers.origin !== origin) {
+          return json(res, 403, { error: "Cross-origin access forbidden on dashboard API" });
+        }
+      }
+      // Static SDK & Agents Install Guide
+      if (pathname === "/agents.md") {
+        res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Access-Control-Allow-Origin": "*" });
+        return res.end(buildAgentsMd(origin));
+      }
+      if (pathname === "/sdk/opencatch.js") return serveFile(res, path.join(SDK_DIR, "opencatch.js"));
+      if (pathname === "/sdk/opencatch-server.mjs") return serveFile(res, path.join(SDK_DIR, "opencatch-server.mjs"));
+      if (pathname.startsWith("/renders/")) {
+        const fname = path.basename(pathname);
+        return serveFile(res, path.join(RENDERS_DIR, fname));
+      }
+
+      // Live Short-Link Redirector (/r/:projectSlug/:code)
+      const shortMatch = pathname.match(/^\/r\/([^/]+)\/([a-z0-9_-]+)$/i);
+      if (shortMatch) {
+        const [, slug, code] = shortMatch;
+        const proj = db.prepare("SELECT * FROM projects WHERE slug = ?").get(slug);
+        if (!proj) return json(res, 404, { error: "Project not found" });
+        const link = db.prepare("SELECT * FROM short_links WHERE project_id = ? AND code = ?").get(proj.id, code.toLowerCase());
+        if (!link) return json(res, 404, { error: "Short link not found" });
+        db.prepare("UPDATE short_links SET clicks = clicks + 1 WHERE id = ?").run(link.id);
+        const dest = new URL(link.target_url);
+        dest.searchParams.set("utm_source", link.utm_source);
+        dest.searchParams.set("utm_medium", link.utm_medium);
+        dest.searchParams.set("utm_campaign", link.utm_campaign);
+        dest.searchParams.set("utm_content", link.code);
+        res.writeHead(302, { Location: dest.toString() });
+        return res.end();
+      }
+
+      // API Health & Meta
+      if (pathname === "/api/health") {
+        const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "1.0.0", projects: count, languages: SUPPORTED_LANGUAGES });
+      }
+
+      // Analytics Ingest (Public SDK Endpoint — CORS allowed)
+      if (pathname === "/api/ingest" && req.method === "POST") {
+        const body = await readBody(req);
+        return json(res, 200, ingestEvent(db, body), true);
+      }
+
+      // Projects CRUD
+      if (pathname === "/api/projects" && req.method === "GET") {
+        const projects = db.prepare(`
+          SELECT p.*,
+            (SELECT score FROM audits WHERE project_id = p.id ORDER BY id DESC LIMIT 1) AS latest_score,
+            (SELECT COUNT(*) FROM tasks WHERE project_id = p.id AND status = 'done') AS tasks_done,
+            (SELECT COUNT(*) FROM tasks WHERE project_id = p.id) AS tasks_total,
+            (SELECT COUNT(*) FROM content_deck WHERE project_id = p.id AND status = 'deck') AS deck_ready,
+            (SELECT COUNT(*) FROM catches WHERE project_id = p.id AND status = 'pending') AS catches_pending
+          FROM projects p ORDER BY p.id DESC
+        `).all();
+        return json(res, 200, { projects, languages: SUPPORTED_LANGUAGES });
+      }
+
+      if (pathname === "/api/projects" && req.method === "POST") {
+        const body = await readBody(req);
+        const result = await onboardProject(db, body);
+        return json(res, 201, result);
+      }
+
+      // Project-scoped routes: /api/projects/:id/...
+      const pm = pathname.match(/^\/api\/projects\/(\d+)(?:\/(.*))?$/);
+      if (pm) {
+        const projectId = Number(pm[1]);
+        const sub = pm[2] || "";
+        const project = db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
+        if (!project) return json(res, 404, { error: "Project not found" });
+
+        // Delete project
+        if (!sub && req.method === "DELETE") {
+          db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
+          return json(res, 200, { ok: true });
+        }
+
+        // Update project metadata & regenerate foundation
+        if (!sub && req.method === "PATCH") {
+          const body = await readBody(req);
+          const safeName = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
+          const safeUrl = typeof body.url === "string" && body.url.trim() ? assertSafeHttpUrl(body.url) : null;
+          db.prepare(`
+            UPDATE projects SET
+              name = COALESCE(?, name),
+              url = COALESCE(?, url),
+              language = COALESCE(?, language),
+              category = COALESCE(?, category),
+              pricing = COALESCE(?, pricing),
+              founder_story = COALESCE(?, founder_story),
+              brand_voice = COALESCE(?, brand_voice),
+              updated_at = datetime('now')
+            WHERE id = ?
+          `).run(safeName, safeUrl, body.language ?? null, body.category ?? null, body.pricing ?? null, body.founder_story ?? null, body.brand_voice ?? null, projectId);
+          const updated = db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
+          if (body.re_research) {
+            const crawl = await runLiveAudit(updated.url, { exactPath: Boolean(updated.exact_path) });
+            const foundation = generateFoundation(updated, crawl);
+            const docStmt = db.prepare("INSERT OR REPLACE INTO foundation_docs (project_id, doc_type, summary_cards_json, structured_json, markdown, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now'))");
+            for (const doc of [foundation.productBrief, foundation.audience, foundation.competitors, foundation.launchPlan]) {
+              docStmt.run(projectId, doc.doc_type, JSON.stringify(doc.summary_cards), JSON.stringify(doc.structured), doc.markdown);
+            }
+          }
+          return json(res, 200, { project: updated });
+        }
+
+        // Full workspace snapshot
+        if (sub === "workspace" && req.method === "GET") {
+          const docs = db.prepare("SELECT * FROM foundation_docs WHERE project_id = ?").all(projectId);
+          const tasks = db.prepare("SELECT * FROM tasks WHERE project_id = ? ORDER BY priority ASC, id ASC").all(projectId);
+          const audits = db.prepare("SELECT * FROM audits WHERE project_id = ? ORDER BY id DESC LIMIT 5").all(projectId);
+          const targets = db.prepare("SELECT * FROM community_targets WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const catches = db.prepare("SELECT * FROM catches WHERE project_id = ? ORDER BY id DESC LIMIT 50").all(projectId);
+          const deck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const media = db.prepare("SELECT * FROM media_library WHERE project_id = ? ORDER BY id DESC").all(projectId);
+          const blogs = db.prepare("SELECT * FROM blog_posts WHERE project_id = ? ORDER BY scheduled_date ASC, id ASC").all(projectId);
+          const health = db.prepare("SELECT * FROM account_health WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const analytics = getAnalyticsOverview(db, projectId);
+          const chat = db.prepare("SELECT * FROM cmo_messages WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          return json(res, 200, { project, docs, tasks, audits, targets, catches, deck, media, blogs, health, analytics, chat, origin });
+        }
+
+        // Tasks toggle
+        const taskM = sub.match(/^tasks\/(\d+)$/);
+        if (taskM && req.method === "PATCH") {
+          const body = await readBody(req);
+          const status = body.status === "done" ? "done" : "todo";
+          db.prepare("UPDATE tasks SET status = ?, completed_at = CASE WHEN ? = 'done' THEN datetime('now') ELSE NULL END WHERE id = ? AND project_id = ?").run(status, status, Number(taskM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+
+        // Live Website & SEO/GEO Crawl
+        if (sub === "audits/run" && req.method === "POST") {
+          const body = await readBody(req);
+          const targetUrl = body.url || project.url;
+          const crawl = await runLiveAudit(targetUrl, { exactPath: Boolean(body.exact_path ?? project.exact_path) });
+          const info = db.prepare(`
+            INSERT INTO audits (project_id, audit_type, target_url, score, pages_crawled, checks_passed, checks_total, checks_json, fixes_json, ai_prompt)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(projectId, body.audit_type || "full_site", crawl.finalUrl, crawl.score, crawl.pagesCrawled, crawl.checksPassed, crawl.checksTotal, JSON.stringify(crawl.checks), JSON.stringify(crawl.fixes), crawl.aiPrompt);
+          return json(res, 200, { id: Number(info.lastInsertRowid), crawl });
+        }
+
+        // Community Catches scan & management
+        if (sub === "catches/scan" && req.method === "POST") {
+          const resScan = await scanLiveConversations(db, project);
+          const catches = db.prepare("SELECT * FROM catches WHERE project_id = ? ORDER BY id DESC LIMIT 50").all(projectId);
+          return json(res, 200, { ...resScan, catches });
+        }
+        const catchM = sub.match(/^catches\/(\d+)$/);
+        if (catchM && req.method === "PATCH") {
+          const body = await readBody(req);
+          db.prepare("UPDATE catches SET draft_reply = COALESCE(?, draft_reply), status = COALESCE(?, status), posted_at = CASE WHEN ? = 'posted' THEN datetime('now') ELSE posted_at END WHERE id = ? AND project_id = ?")
+            .run(body.draft_reply ?? null, body.status ?? null, body.status ?? null, Number(catchM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+        if (sub === "targets" && req.method === "POST") {
+          const body = await readBody(req);
+          db.prepare("INSERT INTO community_targets (project_id, platform, target_type, value, user_added, performance_score) VALUES (?, ?, ?, ?, 1, 90)")
+            .run(projectId, body.platform || "reddit", body.target_type || "keyword", String(body.value || "").trim());
+          return json(res, 201, { ok: true });
+        }
+        if (sub === "targets/autoswap" && req.method === "POST") {
+          const swapped = autoSwapTargets(db, projectId);
+          return json(res, 200, { swapped });
+        }
+
+        // Content Deck (20/day swipe deck, editor, FFmpeg MP4 render, smart auto-schedule)
+        if (sub === "deck/generate" && req.method === "POST") {
+          const body = await readBody(req);
+          const ids = generateDailyDeck(db, project, Number(body.count || 20));
+          return json(res, 201, { created: ids.length, ids });
+        }
+        if (sub === "deck/custom" && req.method === "POST") {
+          const body = await readBody(req);
+          const slides = body.slides || [{ idx: 1, bg: "#0f172a", accent: "#10b981", headline: body.hook || "Custom Post", subtext: body.subtext || project.name }];
+          const info = db.prepare(`
+            INSERT INTO content_deck (project_id, format, angle, title, hook, slides_json, caption, hashtags, platforms_json, hook_score, status)
+            VALUES (?, ?, 'Custom', ?, ?, ?, ?, ?, ?, 95, 'deck')
+          `).run(projectId, body.format || "slideshow", body.title || "Custom Post", body.hook || "Custom Post", JSON.stringify(slides), body.caption || "", body.hashtags || "", JSON.stringify(body.platforms || ["tiktok","instagram","youtube","facebook"]));
+          return json(res, 201, { id: Number(info.lastInsertRowid) });
+        }
+        const deckM = sub.match(/^deck\/(\d+)(?:\/(render))?$/);
+        if (deckM) {
+          const cardId = Number(deckM[1]);
+          const action = deckM[2];
+          const card = db.prepare("SELECT * FROM content_deck WHERE id = ? AND project_id = ?").get(cardId, projectId);
+          if (!card) return json(res, 404, { error: "Card not found" });
+
+          if (action === "render" && req.method === "POST") {
+            const mp4Path = await renderSlideshowMp4(card, RENDERS_DIR);
+            const publicUrl = `/renders/${path.basename(mp4Path)}`;
+            db.prepare("UPDATE content_deck SET rendered_mp4 = ? WHERE id = ?").run(publicUrl, cardId);
+            return json(res, 200, { ok: true, rendered_mp4: publicUrl });
+          }
+
+          if (req.method === "PATCH") {
+            const body = await readBody(req);
+            let scheduledAt = Object.prototype.hasOwnProperty.call(body, "scheduled_at") ? body.scheduled_at : card.scheduled_at;
+            if (body.status === "scheduled" && !scheduledAt) {
+              const existing = db.prepare("SELECT scheduled_at FROM content_deck WHERE project_id = ? AND status = 'scheduled'").all(projectId).map(r => r.scheduled_at);
+              scheduledAt = pickSmartScheduleSlot(existing);
+            }
+            const cleanSlides = Array.isArray(body.slides) ? body.slides.slice(0, 20) : null;
+            db.prepare(`
+              UPDATE content_deck SET
+                hook = COALESCE(?, hook),
+                title = COALESCE(?, title),
+                slides_json = COALESCE(?, slides_json),
+                caption = COALESCE(?, caption),
+                hashtags = COALESCE(?, hashtags),
+                status = COALESCE(?, status),
+                scheduled_at = ?
+              WHERE id = ? AND project_id = ?
+            `).run(
+              body.hook ?? null,
+              body.title ?? null,
+              cleanSlides ? JSON.stringify(cleanSlides) : null,
+              body.caption ?? null,
+              body.hashtags ?? null,
+              body.status ?? null,
+              scheduledAt,
+              cardId,
+              projectId
+            );
+            return json(res, 200, { ok: true, scheduled_at: scheduledAt });
+          }
+        }
+
+        // Blog Calendar & Generator
+        if (sub === "blogs" && req.method === "POST") {
+          const body = await readBody(req);
+          const title = String(body.title || `How to win at ${body.target_keyword || project.name}`);
+          const kw = String(body.target_keyword || project.name);
+          const gen = buildSeoGeoArticle(project, title, kw);
+          const dateStr = body.scheduled_date || new Date().toISOString().slice(0, 10);
+          const info = db.prepare(`
+            INSERT INTO blog_posts (project_id, title, slug, target_keyword, language, scheduled_date, word_count, seo_score, geo_score, content_md, schema_json, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 95, 97, ?, ?, 'draft')
+          `).run(projectId, title, slugify(title), kw, project.language || "English", dateStr, gen.words, gen.md, JSON.stringify(gen.schema));
+          return json(res, 201, { id: Number(info.lastInsertRowid) });
+        }
+        const blogM = sub.match(/^blogs\/(\d+)(?:\/(generate))?$/);
+        if (blogM) {
+          const blogId = Number(blogM[1]);
+          const post = db.prepare("SELECT * FROM blog_posts WHERE id = ? AND project_id = ?").get(blogId, projectId);
+          if (!post) return json(res, 404, { error: "Blog post not found" });
+          if (blogM[2] === "generate" && req.method === "POST") {
+            const gen = buildSeoGeoArticle(project, post.title, post.target_keyword);
+            db.prepare("UPDATE blog_posts SET content_md = ?, word_count = ?, schema_json = ?, status = 'draft' WHERE id = ?").run(gen.md, gen.words, JSON.stringify(gen.schema), blogId);
+            return json(res, 200, { ok: true, word_count: gen.words });
+          }
+          if (req.method === "PATCH") {
+            const body = await readBody(req);
+            db.prepare("UPDATE blog_posts SET title = COALESCE(?, title), scheduled_date = COALESCE(?, scheduled_date), status = COALESCE(?, status), content_md = COALESCE(?, content_md), published_at = CASE WHEN ? = 'published' THEN datetime('now') ELSE published_at END WHERE id = ?")
+              .run(body.title ?? null, body.scheduled_date ?? null, body.status ?? null, body.content_md ?? null, body.status ?? null, blogId);
+            return json(res, 200, { ok: true });
+          }
+          if (req.method === "DELETE") {
+            db.prepare("DELETE FROM blog_posts WHERE id = ?").run(blogId);
+            return json(res, 200, { ok: true });
+          }
+        }
+
+        // Account Health
+        if (sub === "health/reddit-live" && req.method === "POST") {
+          const body = await readBody(req);
+          const result = await auditRedditLive(db, project, body.handle);
+          return json(res, 200, result);
+        }
+        const healthM = sub.match(/^health\/([a-z]+)$/);
+        if (healthM && req.method === "PATCH") {
+          const body = await readBody(req);
+          const updated = updatePlatformHealth(db, projectId, healthM[1], body);
+          return json(res, 200, { health: updated });
+        }
+
+        // Analytics: User Journey & Test Funnel Event
+        const journeyM = sub.match(/^analytics\/journey\/(.+)$/);
+        if (journeyM && req.method === "GET") {
+          return json(res, 200, getUserJourney(db, projectId, decodeURIComponent(journeyM[1])));
+        }
+        if (sub === "analytics/test-funnel" && req.method === "POST") {
+          const uid = `user_${Date.now().toString(36)}`;
+          const sid = `sess_${Date.now().toString(36)}`;
+          const sources = ["reddit", "tiktok", "x", "blog", "linkedin"];
+          const src = sources[Math.floor(Math.random() * sources.length)];
+          ingestEvent(db, { projectKey: project.project_key, sessionId: sid, distinctId: uid, event: "$pageview", path: "/", utm_source: src });
+          ingestEvent(db, { projectKey: project.project_key, sessionId: sid, distinctId: uid, event: "$pageview", path: "/pricing", utm_source: src });
+          ingestEvent(db, { projectKey: project.project_key, sessionId: sid, distinctId: uid, userId: uid, event: "signup", path: "/signup", utm_source: src, set: { email: `${uid}@example.com`, name: `Test User (${src})`, plan: "free" } });
+          ingestEvent(db, { projectKey: project.project_key, sessionId: sid, distinctId: uid, userId: uid, event: "payment_succeeded", path: "/checkout", utm_source: src, set: { plan: "pro" } });
+          return json(res, 200, { ok: true, analytics: getAnalyticsOverview(db, projectId) });
+        }
+
+        // AI CMO Chat
+        if (sub === "chat" && req.method === "POST") {
+          const body = await readBody(req);
+          const reply = await answerCmoQuestion(db, project, body.message || "What should I do next?", body.effort || "medium");
+          return json(res, 200, reply);
+        }
+        const chatRateM = sub.match(/^chat\/(\d+)\/rate$/);
+        if (chatRateM && req.method === "POST") {
+          const body = await readBody(req);
+          db.prepare("UPDATE cmo_messages SET rating = ? WHERE id = ? AND project_id = ?").run(body.rating || "", Number(chatRateM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+      }
+
+      // Static dashboard files
+      let filePath = path.join(PUBLIC_DIR, pathname === "/" ? "index.html" : pathname);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(PUBLIC_DIR, "index.html");
+      }
+      return serveFile(res, filePath);
+    } catch (err) {
+      return json(res, err.statusCode || 500, { error: err.message || "Internal server error" });
+    }
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT || 4310);
+  const host = process.env.HOST || "127.0.0.1";
+  const server = createServer();
+  server.listen(port, host, () => {
+    console.log(`OpenCatch v1.0.0 running at http://${host}:${port}`);
+    console.log(`  • Dashboard:  http://${host}:${port}/`);
+    console.log(`  • SDK:        http://${host}:${port}/sdk/opencatch.js`);
+    console.log(`  • Install MD: http://${host}:${port}/agents.md`);
+  });
+}
