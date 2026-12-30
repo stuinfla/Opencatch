@@ -16,37 +16,49 @@ export function seedCommunityTargets(db, projectId, keywords = []) {
 }
 
 export async function scanLiveConversations(db, project) {
-  const targets = db.prepare("SELECT * FROM community_targets WHERE project_id = ? AND status = 'active'").all(project.id);
+  const targets = db.prepare("SELECT * FROM community_targets WHERE project_id = ? AND status = 'active' ORDER BY user_added DESC, performance_score DESC").all(project.id);
   const keywords = targets.filter(t => t.target_type === "keyword" || t.target_type === "topic").map(t => t.value);
+  const subreddits = targets.filter(t => t.target_type === "subreddit").map(t => t.value.replace(/^r\//i, ""));
   const uniqueKws = [...new Set(keywords)].slice(0, 3);
   const primaryQuery = uniqueKws[0] || project.name;
   const discovered = [];
 
-  // 1. Live Reddit Public JSON Search (100% free, zero API key)
-  try {
-    const q = encodeURIComponent(primaryQuery);
-    const res = await fetch(`https://www.reddit.com/search.json?q=${q}&sort=new&limit=8&t=month`, {
-      headers: { "User-Agent": UA },
-      signal: AbortSignal.timeout(8000)
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const posts = data?.data?.children || [];
-      for (const item of posts.slice(0, 6)) {
-        const d = item.data;
-        if (!d?.title) continue;
-        discovered.push({
-          platform: "reddit",
-          community: d.subreddit_name_prefixed || `r/${d.subreddit}`,
-          thread_title: d.title,
-          thread_url: `https://www.reddit.com${d.permalink}`,
-          thread_excerpt: (d.selftext || d.title).slice(0, 280),
-          author: d.author || "redditor",
-          intent_score: scoreIntent(d.title + " " + (d.selftext || ""))
-        });
+  // 1. Live Reddit Public JSON Search — prioritizes user-added subreddits & exact keywords (100% free, zero API key)
+  const redditUrls = [];
+  if (subreddits.length) {
+    const subJoin = subreddits.slice(0, 4).join("+");
+    redditUrls.push(`https://www.reddit.com/r/${encodeURIComponent(subJoin)}/search.json?q=${encodeURIComponent(primaryQuery)}&restrict_sr=1&sort=new&limit=8&t=year`);
+  }
+  redditUrls.push(`https://www.reddit.com/search.json?q=${encodeURIComponent(primaryQuery)}&sort=new&limit=8&t=year`);
+
+  for (const rUrl of redditUrls) {
+    if (discovered.filter(d => d.platform === "reddit").length >= 6) break;
+    try {
+      const res = await fetch(rUrl, {
+        headers: { "User-Agent": UA },
+        signal: AbortSignal.timeout(8000)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const posts = data?.data?.children || [];
+        for (const item of posts.slice(0, 6)) {
+          const d = item.data;
+          if (!d?.title || !String(d.permalink || "").startsWith("/")) continue;
+          const fullUrl = `https://www.reddit.com${d.permalink}`;
+          if (discovered.some(x => x.thread_url === fullUrl)) continue;
+          discovered.push({
+            platform: "reddit",
+            community: d.subreddit_name_prefixed || `r/${d.subreddit}`,
+            thread_title: d.title,
+            thread_url: fullUrl,
+            thread_excerpt: (d.selftext || d.title).slice(0, 280),
+            author: d.author || "redditor",
+            intent_score: scoreIntent(d.title + " " + (d.selftext || ""))
+          });
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   // 2. Live Hacker News Algolia API (100% free, zero API key)
   try {
