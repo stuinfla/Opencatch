@@ -45,7 +45,9 @@ const PUBLIC_DIR = path.join(ROOT, "public");
 const SDK_DIR = path.join(ROOT, "sdk");
 const RENDERS_DIR = process.env.OPENCATCH_RENDERS_DIR || path.join(ROOT, "data/renders");
 const ADMIN_PASSWORD = process.env.OPENCATCH_ADMIN_PASSWORD || "";
-const SESSION_SECRET = crypto.createHash("sha256").update(process.env.OPENCATCH_SESSION_SECRET || ADMIN_PASSWORD || crypto.randomBytes(32)).digest();
+const SESSION_SECRET = crypto.createHmac("sha256", "opencatch-session-v3-hkdf")
+  .update(process.env.OPENCATCH_SESSION_SECRET || ADMIN_PASSWORD || crypto.randomBytes(32))
+  .digest();
 
 function signSessionToken(ttlMs = 7 * 86400 * 1000) {
   const exp = Date.now() + ttlMs;
@@ -84,9 +86,10 @@ function checkRateLimit(key, maxPerMin) {
 }
 
 function safeEqualStr(a, b) {
-  const ba = Buffer.from(String(a || ""), "utf8");
-  const bb = Buffer.from(String(b || ""), "utf8");
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+  // Hash both sides to fixed 32-byte digests before timingSafeEqual so length never leaks
+  const ha = crypto.createHash("sha256").update(String(a || "")).digest();
+  const hb = crypto.createHash("sha256").update(String(b || "")).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 const MIME = {
@@ -164,7 +167,7 @@ function serveFile(req, res, filePath, allowedRoot, allowPublicCors = false) {
     "Referrer-Policy": "strict-origin-when-cross-origin"
   };
   if (ext === ".html") {
-    headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'";
+    headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'";
   }
   if (allowPublicCors) headers["Access-Control-Allow-Origin"] = "*";
 
@@ -193,8 +196,8 @@ function serveFile(req, res, filePath, allowedRoot, allowPublicCors = false) {
 
 export async function onboardProject(db, input) {
   const rawUrl = String(input.url || "").trim();
-  if (!rawUrl) throw new Error("Project URL is required");
-  const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : "https://" + rawUrl;
+  if (!rawUrl) throw Object.assign(new Error("Project URL is required"), { statusCode: 400 });
+  const url = await assertPublicUrl(/^https?:\/\//i.test(rawUrl) ? rawUrl : "https://" + rawUrl);
   const crawl = await runLiveAudit(url, { exactPath: Boolean(input.exact_path) });
 
   const inferredName = (input.name || "").trim() || crawl.facts.title?.split(/[|\-–—:]/)[0]?.trim() || new URL(url).hostname.replace(/^www\./, "");
@@ -260,9 +263,9 @@ export async function onboardProject(db, input) {
   seedGeoPrompts(db, project);
   seedDefaultExperiment(db, project);
 
-  // Index full project workspace into RuVector RVF HNSW store, then score initial GEO prompts
+  // Index full project workspace into RuVector RVF HNSW store, then score initial local GEO readiness (live AI probe runs on-demand to keep onboarding <3s)
   await indexProjectWorkspace(project, crawl, foundation);
-  await runGeoRadarScan(db, project);
+  await runGeoRadarScan(db, project, { liveProbe: false });
 
   return { project, crawl };
 }
@@ -375,8 +378,10 @@ export function createRequestHandler(dbPath) {
       // Same-origin guard for mutating dashboard API calls (excludes public SDK/webhook endpoints)
       const isPublicApi = pathname === "/api/ingest" || pathname === "/api/webhooks/stripe" || pathname.startsWith("/api/experiments/");
       if (pathname.startsWith("/api/") && !isPublicApi && req.headers.origin) {
-        const expectedHostOrigin = `${proto}://${hostHeader}`;
-        if (req.headers.origin !== expectedHostOrigin) {
+        const directHost = String(req.headers.host || hostHeader).replace(/[^\w.:-]/g, "");
+        const allowedOrigins = new Set([`${proto}://${directHost}`, `${proto}://${hostHeader}`]);
+        if (process.env.OPENCATCH_PUBLIC_ORIGIN) allowedOrigins.add(process.env.OPENCATCH_PUBLIC_ORIGIN.replace(/\/$/, ""));
+        if (!allowedOrigins.has(req.headers.origin)) {
           return json(res, 403, { error: "Cross-origin access forbidden on dashboard API" });
         }
       }
@@ -384,7 +389,8 @@ export function createRequestHandler(dbPath) {
       await ensureAutoSeeded(db);
 
       // Optional dashboard login/logout endpoints when OPENCATCH_ADMIN_PASSWORD is set
-      const clientIp = String((trustProxy ? req.headers["x-forwarded-for"] : "") || req.socket?.remoteAddress || "local").split(",")[0].trim();
+      const xffParts = String(trustProxy ? (req.headers["x-forwarded-for"] || "") : "").split(",").map(s => s.trim()).filter(Boolean);
+      const clientIp = (xffParts.length ? xffParts[xffParts.length - 1] : "") || req.socket?.remoteAddress || "local";
       if (pathname === "/api/auth/login" && req.method === "POST") {
         if (!checkRateLimit(`login:${clientIp}`, 10)) return json(res, 429, { error: "Too many login attempts" });
         if (!ADMIN_PASSWORD) return json(res, 200, { ok: true, authRequired: false });
@@ -402,7 +408,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/auth/logout" && req.method === "POST") {
         res.writeHead(200, {
           "Content-Type": "application/json; charset=utf-8",
-          "Set-Cookie": `oc_sess=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+          "Set-Cookie": `oc_sess=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${proto === "https" ? "; Secure" : ""}`
         });
         return res.end(JSON.stringify({ ok: true }));
       }
@@ -456,7 +462,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.0.0", engine: intel.engine, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.1.0", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Portfolio 60-Second Morning Executive Brief
@@ -465,8 +471,9 @@ export function createRequestHandler(dbPath) {
         return json(res, 200, await buildMorningExecutiveBrief(db));
       }
 
-      // Public Stripe Revenue Attribution Webhook (FAIL-CLOSED HMAC-SHA256 verified)
+      // Public Stripe Revenue Attribution Webhook (FAIL-CLOSED HMAC-SHA256 verified + rate limited)
       if (pathname === "/api/webhooks/stripe" && req.method === "POST") {
+        if (!checkRateLimit(`stripe:${clientIp}`, 120)) return json(res, 429, { error: "Rate limit exceeded" });
         const raw = await readRawBody(req);
         const secret = process.env.STRIPE_WEBHOOK_SECRET || "";
         if (!verifyStripeSignature(raw, req.headers["stripe-signature"], secret)) {
@@ -604,11 +611,12 @@ export function createRequestHandler(dbPath) {
           const b2bTriggers = db.prepare("SELECT * FROM b2b_triggers WHERE project_id = ? ORDER BY relevance_score DESC, id DESC LIMIT 30").all(projectId);
           const competitors = db.prepare("SELECT * FROM competitor_watches WHERE project_id = ? ORDER BY id DESC").all(projectId);
           const fixPrs = db.prepare("SELECT * FROM fix_prs WHERE project_id = ? ORDER BY id DESC LIMIT 10").all(projectId);
+          const founderVideos = db.prepare("SELECT * FROM founder_videos WHERE project_id = ? ORDER BY id DESC LIMIT 10").all(projectId);
           const llmsBlock = buildLlmsTxtBlock(project, geoPrompts);
           return json(res, 200, {
             project, docs, tasks, audits, targets, catches, deck, media, blogs, health,
             analytics, chat, intelligence, geoPrompts, llmsBlock, experiments, revenue,
-            b2bTriggers, competitors, fixPrs, origin
+            b2bTriggers, competitors, fixPrs, founderVideos, origin
           });
         }
 
@@ -630,11 +638,21 @@ export function createRequestHandler(dbPath) {
           return json(res, 200, { ok: true });
         }
 
-        // v3.0: Narrated Founder Video Studio (Live Capture + Voice + QR End Card MP4)
+        // v3.1: Narrated Founder Video Studio (Live Capture + ElevenLabs/TTS + Whisper QA + QR End Card MP4)
         if (sub === "video-studio/render" && req.method === "POST") {
           const body = await readBody(req);
           const result = await renderFounderWalkthroughMp4(project, body, RENDERS_DIR);
-          return json(res, 200, { ok: true, ...result, rendered_mp4: `/renders/${result.filename}` });
+          const publicUrl = `/renders/${result.filename}`;
+          const ins = db.prepare(`
+            INSERT INTO founder_videos (project_id, filename, url, duration_sec, voice_mode, voice_engine_used, voice_warning, capture_mode, capture_warning, whisper_qa_json, qr_target_url, scenes_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            projectId, result.filename, publicUrl, result.durationSec || 0,
+            result.voiceMode || "auto", result.voiceEngine || "", result.voiceWarning || "",
+            result.captureMode || "rendered-cards", result.captureWarning || "",
+            JSON.stringify(result.whisperQa || {}), result.qrUrl || "", JSON.stringify(result.scenes || [])
+          );
+          return json(res, 200, { ok: true, id: Number(ins.lastInsertRowid), ...result, rendered_mp4: publicUrl });
         }
 
         // v3.0: SONA Multi-Armed Bandit A/B Experiments + Simulated Revenue Test
@@ -660,6 +678,10 @@ export function createRequestHandler(dbPath) {
         const trigM = sub.match(/^b2b-triggers\/(\d+)$/);
         if (trigM && req.method === "PATCH") {
           const body = await readBody(req);
+          const allowedStatuses = new Set(["new", "sent", "replied", "archived", "ignored"]);
+          if (body.status !== undefined && !allowedStatuses.has(String(body.status))) {
+            return json(res, 400, { error: "Invalid trigger status (allowed: new, sent, replied, archived, ignored)" });
+          }
           db.prepare("UPDATE b2b_triggers SET status = COALESCE(?, status), outreach_draft = COALESCE(?, outreach_draft) WHERE id = ? AND project_id = ?")
             .run(body.status ?? null, body.outreach_draft ?? null, Number(trigM[1]), projectId);
           return json(res, 200, { ok: true });
@@ -710,7 +732,7 @@ export function createRequestHandler(dbPath) {
           return json(res, 200, { ok: true });
         }
 
-        // Live Website & SEO/GEO Crawl
+        // Live Website & SEO/GEO Crawl (re-indexes crawled pages into RuVector RVF)
         if (sub === "audits/run" && req.method === "POST") {
           const body = await readBody(req);
           const targetUrl = body.url || project.url;
@@ -719,6 +741,7 @@ export function createRequestHandler(dbPath) {
             INSERT INTO audits (project_id, audit_type, target_url, score, pages_crawled, checks_passed, checks_total, checks_json, fixes_json, ai_prompt)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `).run(projectId, body.audit_type || "full_site", crawl.finalUrl, crawl.score, crawl.pagesCrawled, crawl.checksPassed, crawl.checksTotal, JSON.stringify(crawl.checks), JSON.stringify(crawl.fixes), crawl.aiPrompt);
+          await indexProjectWorkspace(project, crawl, null).catch(() => {});
           return json(res, 200, { id: Number(info.lastInsertRowid), crawl });
         }
 
@@ -834,7 +857,7 @@ export function createRequestHandler(dbPath) {
             INSERT INTO blog_posts (project_id, title, slug, target_keyword, language, scheduled_date, word_count, seo_score, geo_score, content_md, schema_json, status)
             VALUES (?, ?, ?, ?, ?, ?, ?, 95, 97, ?, ?, 'draft')
           `).run(projectId, title, slugify(title), kw, project.language || "English", dateStr, gen.words, gen.md, JSON.stringify(gen.schema));
-          await indexDocument({ id: `p${projectId}:blog:${info.lastInsertRowid}`, projectId, kind: "blog", title, text: gen.md.slice(0, 1500) });
+          await indexDocument({ id: `p${projectId}:blog:${info.lastInsertRowid}`, projectId, kind: "blog_draft", title, text: gen.md.slice(0, 1500) });
           return json(res, 201, { id: Number(info.lastInsertRowid) });
         }
         const blogM = sub.match(/^blogs\/(\d+)(?:\/(generate))?$/);
@@ -845,13 +868,21 @@ export function createRequestHandler(dbPath) {
           if (blogM[2] === "generate" && req.method === "POST") {
             const gen = buildSeoGeoArticle(project, post.title, post.target_keyword);
             db.prepare("UPDATE blog_posts SET content_md = ?, word_count = ?, schema_json = ?, status = 'draft' WHERE id = ?").run(gen.md, gen.words, JSON.stringify(gen.schema), blogId);
-            await indexDocument({ id: `p${projectId}:blog:${blogId}`, projectId, kind: "blog", title: post.title, text: gen.md.slice(0, 1500) });
+            await indexDocument({ id: `p${projectId}:blog:${blogId}`, projectId, kind: "blog_draft", title: post.title, text: gen.md.slice(0, 1500) });
             return json(res, 200, { ok: true, word_count: gen.words });
           }
           if (req.method === "PATCH") {
             const body = await readBody(req);
+            const allowedBlogStatus = new Set(["planned", "draft", "published", "archived"]);
+            if (body.status !== undefined && !allowedBlogStatus.has(String(body.status))) {
+              return json(res, 400, { error: "Invalid blog status" });
+            }
             db.prepare("UPDATE blog_posts SET title = COALESCE(?, title), scheduled_date = COALESCE(?, scheduled_date), status = COALESCE(?, status), content_md = COALESCE(?, content_md), published_at = CASE WHEN ? = 'published' THEN datetime('now') ELSE published_at END WHERE id = ?")
               .run(body.title ?? null, body.scheduled_date ?? null, body.status ?? null, body.content_md ?? null, body.status ?? null, blogId);
+            if (body.status === "published") {
+              const updated = db.prepare("SELECT * FROM blog_posts WHERE id = ?").get(blogId);
+              await indexDocument({ id: `p${projectId}:blog:${blogId}`, projectId, kind: "blog", title: updated.title, text: (updated.content_md || "").slice(0, 2000) });
+            }
             return json(res, 200, { ok: true });
           }
           if (req.method === "DELETE") {
@@ -946,7 +977,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const server = createServer();
   server.listen(port, host, () => {
-    console.log(`OpenCatch v3.0.0 (RuVector RVF + SONA + GEO Radar + Video Studio + Revenue A/B) running at http://${host}:${port}`);
+    console.log(`OpenCatch v3.1.0 (RuVector RVF 384d + SONA + Live GEO Probe + Video Studio + Revenue A/B) running at http://${host}:${port}`);
     console.log(`  • Dashboard:  http://${host}:${port}/`);
     console.log(`  • SDK:        http://${host}:${port}/sdk/opencatch.js`);
     console.log(`  • Install MD: http://${host}:${port}/agents.md`);

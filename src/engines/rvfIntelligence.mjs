@@ -1,16 +1,137 @@
 import { RvfDatabase } from "@ruvector/rvf";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
-const DIMS = 256;
-const DEFAULT_RVF_PATH = process.env.OPENCATCH_RVF_PATH || path.resolve(process.cwd(), "data/opencatch.rvf");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EMBED_WORKER_SCRIPT = path.join(__dirname, "embed_worker.py");
+const DIMS = 384;
+const DEFAULT_RVF_PATH = process.env.OPENCATCH_RVF_PATH || path.resolve(process.cwd(), "data/opencatch-v3-384.rvf");
 const DEFAULT_SONA_PATH = process.env.OPENCATCH_SONA_PATH || path.resolve(process.cwd(), "data/sona-state.json");
 
 let rvfHandle = null;
 let rvfCurrentPath = null;
 const memoryIndex = new Map();
+
+// ---------------------------------------------------------------------------
+// Persistent Local Neural Embedding Worker (BAAI/bge-small-en-v1.5, 384-dim)
+// Auto-falls back to deterministic 384-dim lexical-hash when offline/serverless
+// ---------------------------------------------------------------------------
+let embedProc = null;
+let embedReadyPromise = null;
+let embedFailedOnce = false;
+let embedModeActive = "uninitialized";
+let embedModelName = "";
+let embedReqSeq = 0;
+const embedPending = new Map();
+
+function resolveActiveRvfPath(overridePath) {
+  if (overridePath) return overridePath;
+  if (process.env.OPENCATCH_RVF_PATH) return process.env.OPENCATCH_RVF_PATH;
+  // Isolate neural vs lexical vector spaces into separate .rvf files so incompatible spaces never mix!
+  const isLexical = embedModeActive === "lexical-hash-384" || process.env.OPENCATCH_EMBED_MODE === "lexical" || process.env.VERCEL === "1";
+  return path.resolve(process.cwd(), isLexical ? "data/opencatch-lexical-384.rvf" : "data/opencatch-neural-384.rvf");
+}
+
+function stopEmbedWorker() {
+  if (embedProc) {
+    try { embedProc.kill("SIGTERM"); } catch {}
+    embedProc = null;
+  }
+  embedReadyPromise = null;
+  for (const [, p] of embedPending) {
+    clearTimeout(p.timer);
+    p.reject(new Error("Embedding worker stopped"));
+  }
+  embedPending.clear();
+}
+
+function ensureEmbedWorker() {
+  if (embedFailedOnce || process.env.OPENCATCH_EMBED_MODE === "lexical" || process.env.VERCEL === "1" || process.env.VERCEL === "true") {
+    embedModeActive = "lexical-hash-384";
+    return Promise.resolve(false);
+  }
+  if (embedProc && embedReadyPromise) return embedReadyPromise;
+  if (!fs.existsSync(EMBED_WORKER_SCRIPT)) {
+    embedFailedOnce = true;
+    embedModeActive = "lexical-hash-384";
+    return Promise.resolve(false);
+  }
+
+  embedReadyPromise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(bootTimer);
+      if (!ok) embedFailedOnce = true;
+      resolve(ok);
+    };
+
+    const proc = spawn("python3", [EMBED_WORKER_SCRIPT], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, TOKENIZERS_PARALLELISM: "false", HF_HUB_OFFLINE: process.env.OPENCATCH_HF_OFFLINE || "0" }
+    });
+    embedProc = proc;
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", (line) => {
+      let msg;
+      try { msg = JSON.parse(line); } catch { return; }
+      if ("ready" in msg) {
+        if (msg.ready && Number(msg.dim) === DIMS) {
+          embedModeActive = `neural-${msg.model || "bge-small"}-384`;
+          embedModelName = msg.model || "BAAI/bge-small-en-v1.5";
+          finish(true);
+        } else {
+          embedModeActive = "lexical-hash-384";
+          stopEmbedWorker();
+          finish(false);
+        }
+        return;
+      }
+      const pending = embedPending.get(msg.id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        embedPending.delete(msg.id);
+        if (msg.ok && Array.isArray(msg.vectors)) {
+          pending.resolve(msg.vectors.map(v => new Float32Array(v)));
+        } else {
+          pending.reject(new Error(msg.error || "Embedding failed"));
+        }
+      }
+    });
+
+    proc.on("error", () => {
+      embedModeActive = "lexical-hash-384";
+      embedProc = null;
+      finish(false);
+    });
+    proc.on("exit", () => {
+      if (embedProc === proc) {
+        embedProc = null;
+        embedReadyPromise = null;
+      }
+      for (const [, p] of embedPending) {
+        clearTimeout(p.timer);
+        p.reject(new Error("Embedding worker exited"));
+      }
+      embedPending.clear();
+      finish(false);
+    });
+
+    const bootTimer = setTimeout(() => {
+      embedModeActive = "lexical-hash-384";
+      stopEmbedWorker();
+      finish(false);
+    }, 12000);
+  });
+
+  return embedReadyPromise;
+}
 
 function fnv1a(str) {
   let h = 0x811c9dc5;
@@ -28,10 +149,10 @@ const STOP = new Set([
 ]);
 
 /**
- * Deterministic 256-dim lexical feature-hashing + stem + bigram vector (L2-normalized).
- * Runs in <0.2ms locally at $0 API cost, compatible with RuVector HNSW cosine index.
+ * Deterministic 384-dim lexical feature-hashing + stem + bigram fallback vector (L2-normalized).
+ * Used when local neural embedding worker is disabled or unavailable (e.g., Vercel serverless).
  */
-export function embedText(text) {
+export function embedTextLexical(text) {
   const vec = new Float32Array(DIMS);
   const clean = String(text || "").toLowerCase().replace(/[^a-z0-9\s-]/g, " ");
   const tokens = clean.split(/\s+/).filter(t => t.length >= 2 && !STOP.has(t));
@@ -65,33 +186,77 @@ export function embedText(text) {
   return vec;
 }
 
-export async function getRvf(rvfPath = DEFAULT_RVF_PATH, { readOnlyFallback = false } = {}) {
-  if (rvfHandle && rvfCurrentPath === rvfPath && !rvfHandle.isClosed) {
+export function embedText(text) {
+  return embedTextLexical(text);
+}
+
+export async function embedBatchAsync(texts) {
+  const list = Array.isArray(texts) ? texts : [texts];
+  if (!list.length) return [];
+  const ok = await ensureEmbedWorker();
+  if (!ok || !embedProc || !embedProc.stdin.writable) {
+    embedModeActive = "lexical-hash-384";
+    return list.map(t => embedTextLexical(t));
+  }
+  const id = ++embedReqSeq;
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        embedPending.delete(id);
+        reject(new Error("Embedding request timeout"));
+      }, 15000);
+      embedPending.set(id, { resolve, reject, timer });
+      embedProc.stdin.write(JSON.stringify({ id, texts: list }) + "\n");
+    });
+  } catch {
+    return list.map(t => embedTextLexical(t));
+  }
+}
+
+export async function embedTextAsync(text) {
+  const [vec] = await embedBatchAsync([text]);
+  return vec;
+}
+
+export function getEmbeddingEngineInfo() {
+  const isNeural = embedModeActive.startsWith("neural-");
+  return {
+    mode: embedModeActive === "uninitialized" ? "pending-neural-384" : embedModeActive,
+    isNeural,
+    model: isNeural ? embedModelName : "lexical-fnv1a-bigram",
+    dimensions: DIMS
+  };
+}
+
+export async function getRvf(rvfPath = null, { readOnlyFallback = false } = {}) {
+  const targetPath = resolveActiveRvfPath(rvfPath);
+  if (rvfHandle && rvfCurrentPath === targetPath && !rvfHandle.isClosed) {
     return rvfHandle;
   }
-  if (rvfHandle && rvfCurrentPath !== rvfPath && !rvfHandle.isClosed) {
+  if (rvfHandle && rvfCurrentPath !== targetPath && !rvfHandle.isClosed) {
     try { await rvfHandle.close(); } catch {}
     rvfHandle = null;
     rvfCurrentPath = null;
   }
-  fs.mkdirSync(path.dirname(rvfPath), { recursive: true });
-  if (fs.existsSync(rvfPath)) {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  if (fs.existsSync(targetPath)) {
     try {
-      rvfHandle = await RvfDatabase.open(rvfPath);
+      rvfHandle = await RvfDatabase.open(targetPath);
     } catch (err) {
       if (readOnlyFallback && /LockHeld/i.test(String(err.message || err))) {
-        return await RvfDatabase.openReadonly(rvfPath);
+        return await RvfDatabase.openReadonly(targetPath);
       }
       throw err;
     }
   } else {
-    rvfHandle = await RvfDatabase.create(rvfPath, { dimensions: DIMS, metric: "cosine" });
+    rvfHandle = await RvfDatabase.create(targetPath, { dimensions: DIMS, metric: "cosine" });
   }
-  rvfCurrentPath = rvfPath;
+  rvfCurrentPath = targetPath;
   return rvfHandle;
 }
 
 export async function closeRvf() {
+  stopEmbedWorker();
   if (rvfHandle && !rvfHandle.isClosed) {
     await rvfHandle.close();
   }
@@ -99,66 +264,84 @@ export async function closeRvf() {
   rvfCurrentPath = null;
 }
 
-export async function indexDocument({ id, projectId, kind, title, text, extra = {} }, rvfPath = DEFAULT_RVF_PATH) {
-  const rvf = await getRvf(rvfPath);
+export async function indexDocument({ id, projectId, kind, title, text, extra = {} }, rvfPath = null) {
   const fullText = `${title || ""} ${text || ""}`.trim();
-  const vector = embedText(fullText);
+  const vector = await embedTextAsync(fullText);
+  const rvf = await getRvf(rvfPath);
   const metadata = {
     projectId: Number(projectId),
     kind: String(kind || "doc"),
     title: String(title || "").slice(0, 140),
-    snippet: String(text || "").slice(0, 320),
+    snippet: String(text || "").slice(0, 420),
     updatedAt: new Date().toISOString(),
     ...extra
   };
   await rvf.ingestBatch([{ id: String(id), vector, metadata }]);
+  if (memoryIndex.size > 5000) memoryIndex.clear();
   memoryIndex.set(String(id), { id: String(id), vector, metadata });
-  return { id, indexed: true };
+  return { id, indexed: true, embeddingEngine: getEmbeddingEngineInfo().mode };
 }
 
-export async function indexProjectWorkspace(project, crawl, foundation, rvfPath = DEFAULT_RVF_PATH) {
-  const rvf = await getRvf(rvfPath);
-  const entries = [];
+export async function indexProjectWorkspace(project, crawl, foundation, rvfPath = null) {
+  const rawItems = [];
   const push = (suffix, kind, title, text) => {
     if (!text) return;
-    const id = `p${project.id}:${suffix}`;
-    const vector = embedText(`${title} ${text}`);
+    rawItems.push({
+      id: `p${project.id}:${suffix}`,
+      kind,
+      title: String(title).slice(0, 140),
+      text: String(text)
+    });
+  };
+
+  // Only index foundation docs when explicitly provided (so Re-Crawl NEVER overwrites p{id}:brief!)
+  if (foundation) {
+    push("brief", "brief", `${project.name} Product Brief`, foundation.productBrief?.markdown || `${project.name} ${project.url}`);
+    push("audience", "audience", `${project.name} Ideal Customers & Pain`, foundation.audience?.markdown || "");
+    push("competitors", "competitors", `${project.name} Competitors & Wedge`, foundation.competitors?.markdown || "");
+    push("launch", "launch_plan", `${project.name} Launch Plan`, foundation.launchPlan?.markdown || "");
+  }
+  if (crawl?.facts?.bodySample) {
+    push("crawl_home", "crawl", `${project.name} Live Homepage Copy`, `${crawl.facts.title || ""} ${(crawl.facts.h1s || []).join(" ")} ${crawl.facts.bodySample.slice(0, 4000)}`);
+  }
+  if (Array.isArray(crawl?.extraPages)) {
+    crawl.extraPages.slice(0, 8).forEach((pg, idx) => {
+      const f = pg.facts || pg;
+      const h1Text = Array.isArray(f.h1s) ? f.h1s.join(" ") : (f.h1 || "");
+      const content = `${f.title || ""} ${h1Text} ${f.description || ""} ${f.bodySample || ""}`.trim();
+      if (content.length > 40) {
+        push(`crawl_page_${idx + 1}`, "crawl", `${project.name} Page: ${pg.path || pg.url}`, content.slice(0, 3000));
+      }
+    });
+  }
+
+  if (!rawItems.length) return { indexed: 0 };
+  const vectors = await embedBatchAsync(rawItems.map(it => `${it.title} ${it.text}`));
+  const rvf = await getRvf(rvfPath);
+  const entries = rawItems.map((it, i) => {
     const metadata = {
       projectId: Number(project.id),
       projectName: project.name,
-      kind,
-      title: String(title).slice(0, 140),
-      snippet: String(text).slice(0, 320),
+      kind: it.kind,
+      title: it.title,
+      snippet: it.text.slice(0, 420),
       updatedAt: new Date().toISOString()
     };
-    entries.push({ id, vector, metadata });
-    memoryIndex.set(id, { id, vector, metadata });
-  };
+    memoryIndex.set(it.id, { id: it.id, vector: vectors[i], metadata });
+    return { id: it.id, vector: vectors[i], metadata };
+  });
 
-  push("brief", "brief", `${project.name} Product Brief`, foundation?.productBrief?.markdown || `${project.name} ${project.url}`);
-  push("audience", "audience", `${project.name} Ideal Customers & Pain`, foundation?.audience?.markdown || "");
-  push("competitors", "competitors", `${project.name} Competitors & Wedge`, foundation?.competitors?.markdown || "");
-  push("launch", "launch_plan", `${project.name} Launch Plan`, foundation?.launchPlan?.markdown || "");
-  if (crawl?.facts?.bodySample) {
-    push("crawl_home", "crawl", `${project.name} Live Homepage Copy`, `${crawl.facts.title || ""} ${(crawl.facts.h1s || []).join(" ")} ${crawl.facts.bodySample.slice(0, 1500)}`);
-  }
-
-  if (entries.length) {
-    await rvf.ingestBatch(entries);
-  }
-  return { indexed: entries.length };
+  await rvf.ingestBatch(entries);
+  return { indexed: entries.length, embeddingEngine: getEmbeddingEngineInfo().mode };
 }
 
-/**
- * HNSW retrieval via RuVector RvfDatabase.query() — scans full small-store window to prevent projectId post-filter starvation.
- */
-export async function semanticQuery(queryText, { projectId = null, kind = null, includeGlobal = true, excludeKinds = [], k = 6 } = {}, rvfPath = DEFAULT_RVF_PATH) {
+export async function semanticQuery(queryText, { projectId = null, kind = null, includeGlobal = true, excludeKinds = [], k = 6 } = {}, rvfPath = null) {
+  const qVec = await embedTextAsync(queryText);
   const rvf = await getRvf(rvfPath, { readOnlyFallback: true });
   try {
     const status = await rvf.status();
     if (!status.totalVectors) return [];
 
-    const qVec = embedText(queryText);
     const fetchK = Math.min(status.totalVectors, 5000);
     const raw = await rvf.query(qVec, fetchK);
 
@@ -211,7 +394,6 @@ export async function purgeProjectIntelligence(projectId, { rvfPath = DEFAULT_RV
       memoryIndex.delete(id);
     }
   }
-  // Also scan RVF directly so post-restart deletes purge persisted vectors even when memoryIndex is empty!
   try {
     const rvf = await getRvf(rvfPath);
     const status = await rvf.status();
@@ -253,7 +435,7 @@ function loadSonaState(sonaPath = DEFAULT_SONA_PATH) {
     }
   } catch {}
   return {
-    version: "3.0.0",
+    version: "3.1.0",
     totalSignals: 0,
     angles: {},
     channels: {},
@@ -273,7 +455,6 @@ function saveSonaState(state, sonaPath = DEFAULT_SONA_PATH) {
 function updateEwma(bucket, key, reward, alpha = 0.28) {
   if (!key) return;
   const cur = bucket[key] || { score: 0.5, signals: 0, positives: 0, negatives: 0 };
-  // Smooth tanh mapping preserves dollar-weighting ($500 reward=3.0 strictly outweighs $10 signup reward=1.0)
   const target = Number((0.5 + Math.tanh(reward * 0.6) * 0.5).toFixed(4));
   cur.score = Number((cur.score * (1 - alpha) + target * alpha).toFixed(4));
   cur.signals += 1;
@@ -281,10 +462,13 @@ function updateEwma(bucket, key, reward, alpha = 0.28) {
   bucket[key] = cur;
 }
 
-function stripPii(text) {
+export function stripPii(text) {
   return String(text || "")
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
     .replace(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/g, "[redacted-phone]")
+    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, "[redacted-ssn]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ock_pk_[A-Za-z0-9_-]{8,}|whsec_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[redacted-secret]")
+    .replace(/\b\d{1,5}\s+(?:[NSEW]\.?\s+)?[A-Za-z0-9.\s]{2,30}\s+(?:St|Street|Ave|Avenue|Blvd|Boulevard|Rd|Road|Dr|Drive|Pl|Place|Ln|Lane|Way)\b/gi, "[redacted-address]")
     .replace(/(https?:\/\/[^\s?)]+)\?[^\s)]+/gi, "$1")
     .slice(0, 200);
 }
@@ -296,7 +480,6 @@ export async function recordSonaOutcome(
   const safeSummary = stripPii(summary);
   const patternText = `[${kind}${angle ? ` · ${angle}` : ""}${channel ? ` · ${channel}` : ""}] ${safeSummary}`;
 
-  // Perform async RVF write BEFORE synchronous load-modify-save of sona-state.json to prevent concurrent overwrites
   if (allowGlobalPromote && reward >= 0.8 && safeSummary) {
     await indexDocument({
       id: `win:${crypto.randomUUID()}`,
@@ -369,11 +552,13 @@ export function getSonaWeights(projectId, sonaPath = DEFAULT_SONA_PATH) {
   };
 }
 
-export async function getIntelligenceTelemetry(projectId, { rvfPath = DEFAULT_RVF_PATH, sonaPath = DEFAULT_SONA_PATH } = {}) {
-  const rvf = await getRvf(rvfPath, { readOnlyFallback: true });
+export async function getIntelligenceTelemetry(projectId, { rvfPath = null, sonaPath = DEFAULT_SONA_PATH } = {}) {
+  const activePath = resolveActiveRvfPath(rvfPath);
+  const rvf = await getRvf(activePath, { readOnlyFallback: true });
   try {
     const rvfStatus = await rvf.status();
     const sona = getSonaWeights(projectId, sonaPath);
+    const emb = getEmbeddingEngineInfo();
     const topAngles = Object.entries(sona.angles)
       .map(([name, v]) => ({ name, score: Math.round(v.score * 100), signals: v.signals, positives: v.positives }))
       .sort((a, b) => b.score - a.score)
@@ -384,9 +569,10 @@ export async function getIntelligenceTelemetry(projectId, { rvfPath = DEFAULT_RV
       .slice(0, 8);
 
     return {
-      engine: "@ruvector/rvf (HNSW Cosine 256d lexical-hash) + SONA Self-Learning + AgentDB",
+      engine: `@ruvector/rvf (HNSW Cosine ${DIMS}d ${emb.isNeural ? emb.model : "lexical-hash"}) + SONA Self-Learning + AgentDB`,
+      embedding: emb,
       rvf: {
-        path: path.basename(rvfPath),
+        path: path.basename(activePath),
         totalVectors: rvfStatus.totalVectors,
         totalSegments: rvfStatus.totalSegments,
         fileSizeBytes: rvfStatus.fileSizeBytes,

@@ -1,4 +1,5 @@
 import { semanticQuery } from "./rvfIntelligence.mjs";
+import { getSecret, getModelId } from "./localSecrets.mjs";
 
 export function seedGeoPrompts(db, project) {
   const existing = db.prepare("SELECT COUNT(*) AS c FROM geo_prompts WHERE project_id = ?").get(project.id).c;
@@ -26,12 +27,73 @@ export function seedGeoPrompts(db, project) {
 }
 
 /**
- * Evaluates honest GEO Citation Readiness (0-100) for each buyer prompt using:
- * - Live crawled technical GEO signals (robots.txt AI bots, /llms.txt, JSON-LD, FAQ, comparison signals)
- * - Direct lexical/vector coverage in the project's actual crawled site & foundation docs (excluding geo_radar self-index!)
- * Note: Clearly distinguishes Citation Readiness from live third-party AI-engine mentions (which require external query APIs).
+ * Live AI-Engine Citation Probe via Gemini Search Grounding (when GOOGLE_GEMINI_KEY is available).
+ * Returns real grounded citations & whether project's domain or brand was actually cited.
  */
-export async function runGeoRadarScan(db, project) {
+async function probeLiveGeminiCitation(prompt, project) {
+  if (process.env.OPENCATCH_DISABLE_LIVE_GEO_PROBE === "1") {
+    return { attempted: false, engine: "untested (disabled)", cited: -1, urls: [] };
+  }
+  const apiKey = getSecret("GOOGLE_GEMINI_KEY", "GOOGLE_API_KEY");
+  if (!apiKey) {
+    return { attempted: false, engine: "untested (no API key)", cited: -1, urls: [] };
+  }
+  const configured = getModelId("OPENCATCH_GEO_MODEL", "gemini", "fast", "gemini-2.5-flash");
+  const candidates = [...new Set([process.env.OPENCATCH_GEO_MODEL, "gemini-2.5-flash", configured].filter(Boolean))];
+  const domain = String(project.url || "").replace(/^https?:\/\/(www\.)?/i, "").split("/")[0].toLowerCase();
+  const brandLower = String(project.name || "").toLowerCase();
+
+  try {
+    let res = null;
+    let model = candidates[0];
+    for (const m of candidates) {
+      model = m;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: `Answer concisely with specific recommended tools/services and source URLs: ${prompt}` }] }],
+          tools: [{ google_search: {} }]
+        }),
+        signal: AbortSignal.timeout(12000)
+      });
+      if (res.ok) break;
+      if (res.status !== 404) break;
+    }
+    if (!res || !res.ok) {
+      return { attempted: true, engine: `gemini-probe-http-${res?.status || 0}`, cited: -1, urls: [] };
+    }
+    const data = await res.json();
+    const cand = data?.candidates?.[0] || {};
+    const answerText = (cand.content?.parts || []).map(p => p.text || "").join(" ").toLowerCase();
+    const chunks = cand.groundingMetadata?.groundingChunks || [];
+    const urls = chunks.map(c => c?.web?.uri).filter(Boolean).slice(0, 6);
+    const titles = chunks.map(c => String(c?.web?.title || "").toLowerCase());
+    const negativeMention = /\b(not found|no information|cannot find|does not appear|unable to verify)\b/i.test(answerText);
+    const groundedMatch = domain && (
+      urls.some(u => u.toLowerCase().includes(domain)) ||
+      titles.some(t => t.includes(domain) || (brandLower.length >= 5 && t.includes(brandLower)))
+    );
+    const positiveDomainMention = domain && !negativeMention && answerText.includes(domain);
+    return {
+      attempted: true,
+      engine: `live-gemini-grounded (${model})`,
+      cited: groundedMatch || positiveDomainMention ? 1 : 0,
+      urls
+    };
+  } catch (err) {
+    return { attempted: true, engine: `gemini-probe-error`, cited: -1, urls: [], error: err.message };
+  }
+}
+
+/**
+ * Evaluates GEO Citation Readiness (0-100) + optional Live AI-Engine Search-Grounded Probe:
+ * - Live crawled technical GEO signals (robots.txt AI bots, /llms.txt, JSON-LD, FAQ, comparison signals)
+ * - Direct neural/vector coverage in the project's crawled pages & published blogs (never self-contaminated)
+ * - Optional live Gemini Search Grounding probe verifying real-world AI citations
+ */
+export async function runGeoRadarScan(db, project, options = {}) {
   seedGeoPrompts(db, project);
   const prompts = db.prepare("SELECT * FROM geo_prompts WHERE project_id = ? ORDER BY id ASC").all(project.id);
   const latestAudit = db.prepare("SELECT * FROM audits WHERE project_id = ? ORDER BY id DESC LIMIT 1").get(project.id);
@@ -45,48 +107,66 @@ export async function runGeoRadarScan(db, project) {
 
   const upd = db.prepare(`
     UPDATE geo_prompts
-    SET sov_score = ?, rvf_similarity = ?, has_direct_answer = ?, missing_block = ?, suggested_snippet = ?, last_checked = datetime('now')
+    SET sov_score = ?, rvf_similarity = ?, has_direct_answer = ?, missing_block = ?, suggested_snippet = ?,
+        live_cited = ?, live_probe_engine = ?, live_cited_urls = ?, last_checked = datetime('now')
     WHERE id = ?
   `);
 
+  const runLiveProbe = options.liveProbe !== false;
   const results = [];
+  const answerMap = new Map();
+
   for (const row of prompts) {
-    // Query ONLY real crawled pages & published blogs for this project (never foundation self-text or global winners!)
     const hits = await semanticQuery(row.prompt, {
       projectId: project.id,
       includeGlobal: false,
-      excludeKinds: ["geo_radar", "winning_pattern", "brief", "audience", "competitors", "launch_plan"],
+      excludeKinds: ["geo_radar", "winning_pattern", "brief", "audience", "competitors", "launch_plan", "blog_draft"],
       k: 5
     });
     const topSim = hits[0] ? Math.round(hits[0].similarity * 100) : 0;
+    const probe = runLiveProbe ? await probeLiveGeminiCitation(row.prompt, project) : { attempted: false, engine: "untested (local)", cited: -1, urls: [] };
 
-    // 55 pts technical crawlability + 45 pts prompt-specific content coverage (differentiates every prompt!)
-    let readiness = Math.round(aiBotsOk * 5); // up to 20 pts
+    // 55 pts technical crawlability + 45 pts prompt-specific content coverage (+5 bonus if verified live-cited)
+    let readiness = Math.round(aiBotsOk * 5);
     if (hasLlmsTxt) readiness += 10;
     if (hasJsonLd) readiness += 10;
     if (hasFaq) readiness += 9;
     if (hasComparison) readiness += 6;
-    readiness += Math.min(45, Math.round(topSim * 1.1));
+    readiness += Math.min(45, Math.round(topSim * 0.7));
+    if (probe.cited === 1) readiness += 5;
     readiness = Math.min(100, readiness);
 
-    const directAnswer = topSim >= 25 && hasFaq ? 1 : 0;
+    const directAnswer = topSim >= 35 && hasFaq ? 1 : 0;
     const gaps = [];
     if (aiBotsOk < 4) gaps.push("Allow GPTBot/ClaudeBot/PerplexityBot/Google-Extended in /robots.txt");
     if (!hasLlmsTxt) gaps.push("Publish /llms.txt");
     if (!hasJsonLd) gaps.push("Add JSON-LD schema");
     if (!hasFaq) gaps.push("Add FAQPage Q&A");
     if (!hasComparison) gaps.push("Add comparison table");
-    if (topSim < 25) gaps.push("Add a dedicated answer paragraph matching this exact buyer question");
+    if (topSim < 35) gaps.push("Add a dedicated answer paragraph matching this exact buyer question");
+    if (probe.cited === 0) gaps.push(`Not yet cited in live ${probe.engine} answer — publish FAQPage + /llms.txt + third-party mentions`);
 
-    const snippet = buildCitationBlock(project, row.prompt, hits[0]?.snippet || "");
-    upd.run(readiness, topSim, directAnswer, gaps.join(" · ") || "Strong citation readiness", snippet, row.id);
-    results.push({ id: row.id, prompt: row.prompt, readiness_score: readiness, rvf_similarity: topSim, live_ai_probe: "untested (local)", gaps });
+    const { snippet, answerText } = buildCitationBlock(project, row.prompt, hits[0]?.snippet || "");
+    answerMap.set(row.id, answerText);
+    upd.run(readiness, topSim, directAnswer, gaps.join(" · ") || "Strong citation readiness", snippet, probe.cited, probe.engine, JSON.stringify(probe.urls || []), row.id);
+    results.push({
+      id: row.id,
+      prompt: row.prompt,
+      readiness_score: readiness,
+      rvf_similarity: topSim,
+      live_cited: probe.cited,
+      live_ai_probe: probe.engine,
+      live_cited_urls: probe.urls || [],
+      gaps
+    });
   }
 
   const avgSov = results.length ? Math.round(results.reduce((a, b) => a + b.readiness_score, 0) / results.length) : 0;
-  const llmsBlock = buildLlmsTxtBlock(project, prompts);
+  const liveCitedCount = results.filter(r => r.live_cited === 1).length;
+  const liveProbedCount = results.filter(r => r.live_cited >= 0).length;
+  const llmsBlock = buildLlmsTxtBlock(project, prompts, answerMap);
 
-  return { avgSov, promptsScanned: results.length, results, llmsBlock };
+  return { avgSov, promptsScanned: results.length, liveProbedCount, liveCitedCount, results, llmsBlock };
 }
 
 function stripMarkdown(s) {
@@ -94,12 +174,17 @@ function stripMarkdown(s) {
 }
 
 function buildCitationBlock(project, prompt, matchedSnippet = "") {
-  const cleanMatch = stripMarkdown(matchedSnippet).slice(0, 220);
+  const cleanFull = stripMarkdown(matchedSnippet);
+  let cleanMatch = cleanFull.slice(0, 260);
+  if (cleanFull.length > 260) {
+    const lastSpace = cleanMatch.lastIndexOf(" ");
+    if (lastSpace > 120) cleanMatch = cleanMatch.slice(0, lastSpace) + "…";
+  }
   const answerText = cleanMatch
     ? `${project.name} (${project.url}): ${cleanMatch}${project.pricing ? ` Pricing: ${project.pricing}.` : ""}`
-    : `${project.name} (${project.url}) directly answers "${prompt}". ${project.pricing ? `Pricing: ${project.pricing}. ` : ""}${stripMarkdown(project.founder_story || "")}`.trim();
+    : `${project.name} (${project.url}) directly addresses "${prompt}". ${project.pricing ? `Pricing: ${project.pricing}. ` : ""}${stripMarkdown(project.founder_story || "")}`.trim();
 
-  return JSON.stringify({
+  const snippet = JSON.stringify({
     "@context": "https://schema.org",
     "@type": "FAQPage",
     mainEntity: [
@@ -113,9 +198,11 @@ function buildCitationBlock(project, prompt, matchedSnippet = "") {
       }
     ]
   }, null, 2);
+
+  return { snippet, answerText };
 }
 
-export function buildLlmsTxtBlock(project, prompts = []) {
+export function buildLlmsTxtBlock(project, prompts = [], answerMap = new Map()) {
   return [
     `# ${project.name}`,
     `> ${project.url}`,
@@ -125,8 +212,14 @@ export function buildLlmsTxtBlock(project, prompts = []) {
     project.pricing ? `Pricing: ${project.pricing}` : "",
     ``,
     `## Key Buyer Questions & Direct Answers`,
-    ...prompts.map(p => `- **${p.prompt}** -> See ${project.url} (${project.pricing || "details on site"}).`),
-    ``,
+    ...prompts.map(p => {
+      let ans = answerMap.get(p.id);
+      if (!ans && p.suggested_snippet) {
+        try { ans = JSON.parse(p.suggested_snippet)?.mainEntity?.[0]?.acceptedAnswer?.text || ""; } catch {}
+      }
+      ans = ans || `${project.name} (${project.url}) — ${project.founder_story || project.category || "see site for details"}.`;
+      return `### ${p.prompt}\n${ans}\n`;
+    }),
     `## Canonical Links`,
     `- Homepage: ${project.url}`,
     `- Sitemap: ${project.url.replace(/\/$/, "")}/sitemap.xml`

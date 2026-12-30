@@ -123,10 +123,18 @@ function init(config = {}) {
   state.apiHost = config.apiHost || "http://127.0.0.1:4310";
   state.site = config.site || "app";
   state.optedOut = Boolean(config.optOutCapturingByDefault);
-  state.sessionId = sessionStorage.getItem("ock_sid") || uid("sess");
-  state.distinctId = localStorage.getItem("ock_did") || uid("anon");
-  sessionStorage.setItem("ock_sid", state.sessionId);
-  localStorage.setItem("ock_did", state.distinctId);
+  try {
+    state.sessionId = sessionStorage.getItem("ock_sid") || uid("sess");
+    sessionStorage.setItem("ock_sid", state.sessionId);
+  } catch {
+    state.sessionId = uid("sess");
+  }
+  try {
+    state.distinctId = localStorage.getItem("ock_did") || uid("anon");
+    localStorage.setItem("ock_did", state.distinctId);
+  } catch {
+    state.distinctId = uid("anon");
+  }
 
   if (!state.optedOut) send("$pageview", { title: document.title });
 
@@ -148,7 +156,7 @@ function setIdentity(userId, properties = {}, propertiesOnce = {}) {
   if (!state.initialized) return;
   if (state.userId && state.userId !== userId) {
     state.sessionId = uid("sess");
-    sessionStorage.setItem("ock_sid", state.sessionId);
+    try { sessionStorage.setItem("ock_sid", state.sessionId); } catch {}
   }
   state.userId = String(userId);
   send("$identify", {}, { userId: state.userId, set: properties, setOnce: propertiesOnce });
@@ -157,7 +165,9 @@ function setIdentity(userId, properties = {}, propertiesOnce = {}) {
 function resetIdentity() {
   state.userId = "";
   state.sessionId = uid("sess");
-  if (isBrowser()) sessionStorage.setItem("ock_sid", state.sessionId);
+  if (isBrowser()) {
+    try { sessionStorage.setItem("ock_sid", state.sessionId); } catch {}
+  }
 }
 
 function optInCapturing() {
@@ -169,12 +179,19 @@ function optOutCapturing() {
   state.optedOut = true;
 }
 
+const AB_TTL_MS = 24 * 60 * 60 * 1000;
+
 async function getVariant(experiment = "hero_headline") {
   if (!state.initialized || state.optedOut || !isBrowser()) return { experiment, variant: "A", copy: "" };
   const cacheKey = `ock_ab_${experiment}`;
   try {
     const cached = localStorage.getItem(cacheKey);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed && parsed._ts && (Date.now() - parsed._ts) < AB_TTL_MS) {
+        return parsed.data;
+      }
+    }
   } catch {}
   try {
     const url = `${state.apiHost.replace(/\/$/, "")}/api/experiments/assign`;
@@ -187,22 +204,30 @@ async function getVariant(experiment = "hero_headline") {
     });
     if (res.ok) {
       const data = await res.json();
-      try { localStorage.setItem(cacheKey, JSON.stringify(data)); } catch {}
+      try { localStorage.setItem(cacheKey, JSON.stringify({ _ts: Date.now(), data })); } catch {}
       return data;
     }
   } catch {}
   return { experiment, variant: "A", copy: "" };
 }
 
-function trackConversion(experiment = "hero_headline", variant = "A") {
+function trackConversion(experiment = "hero_headline", variant = "") {
   if (!state.initialized || state.optedOut || !isBrowser()) return;
+  let resolvedVariant = String(variant || "").trim();
+  if (!resolvedVariant) {
+    try {
+      const cached = JSON.parse(localStorage.getItem(`ock_ab_${experiment}`) || "null");
+      resolvedVariant = cached?.data?.variant || "";
+    } catch {}
+  }
+  if (!resolvedVariant) return;
   const url = `${state.apiHost.replace(/\/$/, "")}/api/experiments/convert`;
   fetch(url, {
     method: "POST",
     mode: "cors",
     credentials: "omit",
     headers: { "Content-Type": "text/plain;charset=UTF-8" },
-    body: JSON.stringify({ projectKey: state.projectKey, experiment, variant }),
+    body: JSON.stringify({ projectKey: state.projectKey, experiment, variant: resolvedVariant }),
     keepalive: true
   }).catch(() => {});
 }

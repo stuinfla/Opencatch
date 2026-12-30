@@ -2,12 +2,15 @@ import crypto from "node:crypto";
 import { extractHtmlFacts } from "./crawler.mjs";
 import { safeFetchPublic, assertPublicUrl } from "./safeFetch.mjs";
 
-const UA = "OpenCatch/3.0 (Competitor Radar)";
+const UA = "OpenCatch/3.1 (Competitor Radar)";
 
 function normalizeCompUrl(raw) {
   try {
-    const withScheme = /^https?:\/\//i.test(raw) ? raw.trim() : "https://" + String(raw || "").trim();
+    const clean = String(raw || "").trim();
+    if (!clean) throw new Error("empty");
+    const withScheme = /^https?:\/\//i.test(clean) ? clean : "https://" + clean;
     const u = new URL(withScheme);
+    if (!u.hostname || !u.hostname.includes(".")) throw new Error("invalid host");
     u.hostname = u.hostname.toLowerCase().replace(/^www\./, "");
     u.pathname = u.pathname.replace(/\/+$/, "") || "/";
     u.hash = "";
@@ -43,6 +46,9 @@ export async function addAndScanCompetitor(db, project, { name, url }) {
   if (existing.last_h1 !== snap.h1) diffs.push(`H1 changed: "${existing.last_h1}" → "${snap.h1}"`);
   if (existing.last_pricing !== snap.pricing) diffs.push(`Pricing changed: "${existing.last_pricing}" → "${snap.pricing}"`);
   if (existing.sitemap_count !== snap.sitemapCount) diffs.push(`Sitemap pages: ${existing.sitemap_count} → ${snap.sitemapCount}`);
+  if (existing.last_hash && existing.last_hash !== snap.hash && diffs.length === 0) {
+    diffs.push(`Homepage copy/CTA shifted (hash ${existing.last_hash.slice(0, 8)} → ${snap.hash.slice(0, 8)})`);
+  }
 
   const diffText = diffs.length ? diffs.join(" | ") : "No material changes since last scan";
   const counter = buildCounterAngle(project, existing.name, snap, diffText);
@@ -64,6 +70,17 @@ export async function rescanAllCompetitors(db, project) {
   return settled.map((s, i) => (s.status === "fulfilled" ? s.value : { id: rows[i].id, error: s.reason?.message || "Fetch failed (baseline preserved)" }));
 }
 
+async function countSitemapUrls(sitemapRes) {
+  if (!sitemapRes.ok || !sitemapRes.text) return 0;
+  const text = sitemapRes.text;
+  if (/<sitemapindex/i.test(text)) {
+    const childLocs = [...text.matchAll(/<loc>([^<]+)<\/loc>/gi)].map(m => m[1].trim()).slice(0, 5);
+    const children = await Promise.all(childLocs.map(u => safeFetchPublic(u, { timeoutMs: 4000, maxBytes: 400_000, userAgent: UA })));
+    return children.reduce((sum, c) => sum + (c.ok ? (c.text.match(/<loc>/gi) || []).length : 0), 0);
+  }
+  return (text.match(/<loc>/gi) || []).length;
+}
+
 async function fetchCompetitorSnapshot(url) {
   const origin = new URL(url).origin;
   const [homeRes, sitemapRes, pricingRes] = await Promise.all([
@@ -76,18 +93,18 @@ async function fetchCompetitorSnapshot(url) {
   }
 
   const facts = extractHtmlFacts(homeRes.text, homeRes.url);
-  const priceRe = /(?:[$€£]\d[\d,.]*(?:\s*\/\s*(?:mo|month|yr|year|week|4 weeks)))/gi;
-  const fallbackPriceRe = /(?:[$€£]\d[\d,.]{0,6})/gi;
+  // Matches recurring/explicit plan prices ($49/mo, $199 per month, $99 billed annually) while ignoring "save $5,000"
+  const priceRe = /(?:[$€£]\d[\d,.]*(?:\s*(?:\/|\bper\b)\s*(?:mo|month|yr|year|week|4 weeks|seat|user)|\s+billed\s+(?:monthly|annually|yearly)))/gi;
   const pBody = pricingRes.ok ? extractHtmlFacts(pricingRes.text, pricingRes.url).bodySample : "";
   const combinedCopy = `${pBody} ${facts.bodySample}`;
   let priceMatches = (combinedCopy.match(priceRe) || []).slice(0, 6);
-  if (!priceMatches.length) priceMatches = (pBody.match(fallbackPriceRe) || []).slice(0, 6);
+  if (!priceMatches.length && pBody) {
+    const cleanPricingText = pBody.replace(/\b(?:save|worth|over|up to|raised|funding)\s+[$€£]\d[\d,.]*/gi, "");
+    priceMatches = (cleanPricingText.match(/[$€£]\d{1,4}(?:\.\d{2})?\b/g) || []).slice(0, 6);
+  }
 
   const pricing = [...new Set(priceMatches)].join(", ") || "No public price visible";
-  let sitemapCount = 0;
-  if (sitemapRes.ok) {
-    sitemapCount = (sitemapRes.text.match(/<loc>/gi) || []).length;
-  }
+  const sitemapCount = await countSitemapUrls(sitemapRes);
   const h1 = facts.h1s[0] || "";
   const hash = crypto.createHash("sha256").update(`${facts.title}|${h1}|${pricing}|${sitemapCount}|${facts.bodySample.slice(0, 1200)}`).digest("hex").slice(0, 16);
 

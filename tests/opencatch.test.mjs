@@ -13,6 +13,9 @@ process.env.OPENCATCH_RVF_PATH = tmpRvf;
 process.env.OPENCATCH_SONA_PATH = tmpSona;
 process.env.OPENCATCH_RENDERS_DIR = tmpRenders;
 process.env.OPENCATCH_DISABLE_AGENTDB_SYNC = "1";
+process.env.OPENCATCH_DISABLE_LIVE_GEO_PROBE = "1";
+process.env.OPENCATCH_SKIP_WHISPER_QA = "1";
+process.env.OPENCATCH_EMBED_MODE = "lexical";
 process.env.STRIPE_WEBHOOK_SECRET = "whsec_test_opencatch_secret";
 
 const { createServer } = await import("../src/server.mjs");
@@ -258,6 +261,9 @@ test("7. v3.0 GEO Radar, Stripe Webhook Revenue Attribution, SONA Bandit A/B, Co
     "http://[64:ff9b:1::7f00:1]/",
     "http://[2002:7f00:0001::]/",
     "http://[fe90::1]/",
+    "http://[0000:0000:0000:0000:0000:0000:0000:0001]/",
+    "http://[0:0:0:0:0:ffff:127.0.0.1]/",
+    "http://[2001:0db8::1]/",
     "http://192.88.99.1/",
     "http://100.95.179.114/"
   ]) {
@@ -303,10 +309,10 @@ test("7. v3.0 GEO Radar, Stripe Webhook Revenue Attribution, SONA Bandit A/B, Co
   const brief = await (await fetch(`${baseUrl}/api/brief`)).json();
   assert.equal(brief.totals.totalRevenueUsd, 390);
   assert.equal(brief.totals.totalRevenue24hUsd, 390);
-  assert.match(brief.markdown, /OpenCatch v3\.0 Morning Executive Brief/);
+  assert.match(brief.markdown, /OpenCatch v3\.1 Morning Executive Brief/);
 });
 
-test("8. v3.0 Narrated Founder Video Studio renders real 1080x1920 MP4 with QR end card", async () => {
+test("8. v3.1 Narrated Founder Video Studio renders real 1080x1920 MP4 with QR end card & persists in SQLite", async () => {
   const res = await fetch(`${baseUrl}/api/projects/${projectId}/video-studio/render`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -315,9 +321,76 @@ test("8. v3.0 Narrated Founder Video Studio renders real 1080x1920 MP4 with QR e
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.hasQrEndCard, true);
+  assert.ok(data.id > 0, "Expected founder_videos row persisted in SQLite");
   const mp4Res = await fetch(`${baseUrl}${data.rendered_mp4}`);
   assert.equal(mp4Res.status, 200);
   const buf = Buffer.from(await mp4Res.arrayBuffer());
   assert.ok(buf.length > 8000);
   assert.ok(buf.includes(Buffer.from("ftyp")));
+
+  const ws = await (await fetch(`${baseUrl}/api/projects/${projectId}/workspace`)).json();
+  assert.ok(ws.founderVideos.length >= 1, "Expected founderVideos returned in workspace snapshot");
+});
+
+test("9. v3.1 Bedrock Security: CSRF block, B2B status allowlist, JPY zero-decimal Stripe, shQuote injection, stripPii", async () => {
+  // CSRF cross-origin block on dashboard API
+  const csrfRes = await fetch(`${baseUrl}/api/projects`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Origin": "https://evil.example.com" },
+    body: JSON.stringify({ url: "https://heycatch.ai" })
+  });
+  assert.equal(csrfRes.status, 403);
+
+  // B2B trigger status allowlist rejects invalid status with 400
+  const badTrig = await fetch(`${baseUrl}/api/projects/${projectId}/b2b-triggers/999`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "DROP TABLE" })
+  });
+  assert.equal(badTrig.status, 400);
+
+  // Multi-currency zero-decimal JPY Stripe webhook + non-USD footnote in Morning Brief
+  const crypto = await import("node:crypto");
+  const jpyPayload = JSON.stringify({
+    id: "evt_test_jpy_1",
+    type: "payment_intent.succeeded",
+    data: {
+      object: {
+        id: "pi_test_jpy_1",
+        amount_received: 5000,
+        currency: "jpy",
+        metadata: { projectKey, utm_source: "x" }
+      }
+    }
+  });
+  const ts = Math.floor(Date.now() / 1000);
+  const sig = crypto.createHmac("sha256", process.env.STRIPE_WEBHOOK_SECRET).update(`${ts}.${jpyPayload}`).digest("hex");
+  const jpyRes = await fetch(`${baseUrl}/api/webhooks/stripe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "stripe-signature": `t=${ts},v1=${sig}` },
+    body: jpyPayload
+  });
+  assert.equal(jpyRes.status, 200);
+  const jpyData = await jpyRes.json();
+  assert.equal(jpyData.dollars, "5000");
+
+  const brief = await (await fetch(`${baseUrl}/api/brief`)).json();
+  assert.ok(brief.totals.nonUsdSummary.includes("5000 JPY"));
+
+  // shQuote injection safety in Fix PR Builder
+  const evilPr = await (await fetch(`${baseUrl}/api/projects/${projectId}/auto-pr/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ repo_path: "/tmp/foo'; rm -rf / #" })
+  })).json();
+  assert.match(evilPr.fixPr.patch_plan, /'\/tmp\/foo'\\''/);
+  assert.match(evilPr.fixPr.patch_plan, /DEFAULT_BRANCH=/);
+
+  // stripPii preserves normal prose question marks while stripping URL query strings, emails, phones
+  const { stripPii } = await import("../src/engines/rvfIntelligence.mjs");
+  const cleaned = stripPii("Is this safe? Contact ceo@site.com or 212-555-0199 at https://a.com/x?token=secret");
+  assert.match(cleaned, /^Is this safe\?/);
+  assert.ok(!cleaned.includes("ceo@site.com"));
+  assert.ok(!cleaned.includes("212-555-0199"));
+  assert.ok(!cleaned.includes("token=secret"));
 });

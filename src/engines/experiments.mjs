@@ -149,35 +149,60 @@ export function verifyStripeSignature(rawBody, sigHeader, secret, maxAgeSec = 30
   });
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"
+]);
+
+export function formatCurrencyAmount(amountMinor, currency = "usd") {
+  const cur = String(currency || "usd").toLowerCase();
+  const isZero = ZERO_DECIMAL_CURRENCIES.has(cur);
+  const major = isZero ? Number(amountMinor || 0) : Number(amountMinor || 0) / 100;
+  return { major, formatted: major.toFixed(isZero ? 0 : 2), currency: cur, isZeroDecimal: isZero };
+}
+
+const FX_TO_USD = {
+  usd: 1, eur: 0.92, gbp: 0.79, cad: 1.38, aud: 1.52,
+  jpy: 150, krw: 1380, vnd: 25000, clp: 950
+};
+
 export async function processStripeWebhook(db, event) {
   const type = String(event?.type || "");
-  if (!["checkout.session.completed", "payment_intent.succeeded"].includes(type)) {
+  if (!["checkout.session.completed", "payment_intent.succeeded", "invoice.paid", "charge.refunded"].includes(type)) {
     return { ok: true, ignored: true, type };
   }
   const obj = event.data?.object || {};
   if (type === "checkout.session.completed" && obj.payment_status && obj.payment_status !== "paid") {
     return { ok: true, ignored: true, reason: `payment_status=${obj.payment_status}` };
   }
-  const meta = obj.metadata || {};
+  const meta = obj.metadata || obj.subscription_details?.metadata || {};
   const projectKey = String(meta.projectKey || meta.project_key || "").trim();
   if (!projectKey) {
-    throw Object.assign(new Error("Missing metadata.projectKey on Stripe event"), { statusCode: 400 });
+    // Return 200 ignored on payment_intent/invoice/charge events that don't carry OpenCatch metadata (prevents 3-day Stripe retries)
+    if (type !== "checkout.session.completed") {
+      return { ok: true, ignored: true, reason: "missing metadata.projectKey" };
+    }
+    throw Object.assign(new Error("Missing metadata.projectKey on Stripe checkout event"), { statusCode: 400 });
   }
   const project = db.prepare("SELECT * FROM projects WHERE project_key = ?").get(projectKey);
   if (!project) throw Object.assign(new Error("Invalid metadata.projectKey"), { statusCode: 404 });
 
   const stripeEventId = String(event.id || "");
-  const paymentRef = String(obj.payment_intent || obj.id || "");
-  const amountCents = Number(obj.amount_total ?? obj.amount_received ?? obj.amount ?? 0);
+  const paymentRef = type === "charge.refunded"
+    ? `refund:${obj.payment_intent || obj.id || stripeEventId}`
+    : String(obj.payment_intent || meta.checkout_session_id || obj.id || "");
+  const rawMinor = type === "charge.refunded"
+    ? -Math.abs(Number(obj.amount_refunded ?? obj.amount ?? 0))
+    : Number(obj.amount_total ?? obj.amount_paid ?? obj.amount_received ?? obj.amount ?? 0);
+  const amountCents = rawMinor;
   const currency = String(obj.currency || "usd").toLowerCase();
   const email = String(obj.customer_details?.email || obj.customer_email || meta.email || "");
   const utmSource = String(meta.utm_source || "stripe_direct");
   const utmCampaign = String(meta.utm_campaign || "");
   const expKey = String(meta.experiment || "");
   const variantId = String(meta.variant || "");
-  const planName = String(meta.plan || "paid");
+  const planName = String(meta.plan || (type === "charge.refunded" ? "refund" : "paid"));
 
-  // Atomic idempotent insert prevents concurrent Stripe retry double-counting
+  // Atomic idempotent insert prevents concurrent Stripe retry & cross-event double-counting
   db.exec("BEGIN IMMEDIATE");
   try {
     const resIns = db.prepare(`
@@ -193,26 +218,26 @@ export async function processStripeWebhook(db, event) {
     throw err;
   }
 
-  const zeroDecimal = new Set(["jpy", "krw", "vnd"]).has(currency);
-  const majorUnits = zeroDecimal ? amountCents : amountCents / 100;
-  const dollars = majorUnits.toFixed(zeroDecimal ? 0 : 2);
+  const amt = formatCurrencyAmount(amountCents, currency);
+  const fx = FX_TO_USD[currency] || 1;
+  const usdApprox = amt.major / fx;
   await recordSonaOutcome({
     projectId: project.id,
     projectName: project.name,
-    kind: "stripe_revenue",
+    kind: type === "charge.refunded" ? "stripe_refund" : "stripe_revenue",
     channel: utmSource,
-    reward: Math.min(3.0, 1.0 + majorUnits / 200),
-    summary: `Verified Stripe revenue ${dollars} ${currency.toUpperCase()} via ${utmSource} (${planName})`
+    reward: type === "charge.refunded" ? -1.0 : Math.min(3.0, 1.0 + Math.max(0, usdApprox) / 200),
+    summary: `Verified Stripe ${type === "charge.refunded" ? "refund" : "revenue"} ${amt.formatted} ${currency.toUpperCase()} via ${utmSource} (${planName})`
   });
 
-  if (expKey && variantId) {
+  if (expKey && variantId && type !== "charge.refunded") {
     await recordBanditConversion(db, {
       projectId: project.id, projectName: project.name, experimentKey: expKey, variantId,
       revenueCents: amountCents, emitSona: false
     });
   }
 
-  return { ok: true, projectId: project.id, amountCents, dollars, currency, utmSource };
+  return { ok: true, projectId: project.id, amountCents, dollars: amt.formatted, currency, utmSource };
 }
 
 export function getRevenueSummary(db, projectId) {
@@ -221,6 +246,14 @@ export function getRevenueSummary(db, projectId) {
            COUNT(*) AS orders
     FROM revenue_events WHERE project_id = ?
   `).get(projectId);
+  const byCurrency = db.prepare(`
+    SELECT currency, COUNT(*) AS orders, COALESCE(SUM(amount_cents), 0) AS total_minor
+    FROM revenue_events WHERE project_id = ?
+    GROUP BY currency ORDER BY total_minor DESC
+  `).all(projectId).map(r => {
+    const f = formatCurrencyAmount(r.total_minor, r.currency);
+    return { currency: r.currency, orders: r.orders, totalMinor: r.total_minor, formatted: f.formatted };
+  });
   const byChannel = db.prepare(`
     SELECT utm_source AS channel, currency, COUNT(*) AS orders, COALESCE(SUM(amount_cents), 0) AS revenue_cents
     FROM revenue_events WHERE project_id = ?
@@ -230,6 +263,7 @@ export function getRevenueSummary(db, projectId) {
   return {
     totalRevenueUsd: Number(((totals?.total_usd_cents || 0) / 100).toFixed(2)),
     orders: totals?.orders || 0,
+    byCurrency,
     byChannel,
     recent
   };

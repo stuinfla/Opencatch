@@ -3,12 +3,13 @@ import { getDb } from "../src/db.mjs";
 import { createServer, onboardProject } from "../src/server.mjs";
 import { runLiveAudit } from "../src/engines/crawler.mjs";
 import { buildMorningExecutiveBrief } from "../src/engines/executiveBrief.mjs";
+import { closeRvf } from "../src/engines/rvfIntelligence.mjs";
 
 const [, , cmd, ...args] = process.argv;
 
 async function main() {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
-    console.log(`OpenCatch CLI v3.0.0 — Free Self-Learning Multi-Project Growth OS
+    console.log(`OpenCatch CLI v3.1.0 — Free Self-Learning Multi-Project Growth OS
 
 Usage:
   opencatch serve [port]          Start the OpenCatch dashboard & analytics server (default 4310)
@@ -21,9 +22,13 @@ Usage:
   }
 
   if (cmd === "brief") {
-    const db = getDb();
-    const b = await buildMorningExecutiveBrief(db);
-    console.log(b.markdown);
+    try {
+      const db = getDb();
+      const b = await buildMorningExecutiveBrief(db);
+      console.log(b.markdown);
+    } finally {
+      await closeRvf();
+    }
     return;
   }
 
@@ -31,7 +36,7 @@ Usage:
     const port = Number(args[0] || process.env.PORT || 4310);
     const server = createServer();
     server.listen(port, "127.0.0.1", () => {
-      console.log(`OpenCatch v3.0.0 running at http://127.0.0.1:${port}`);
+      console.log(`OpenCatch v3.1.0 running at http://127.0.0.1:${port}`);
     });
     return;
   }
@@ -51,9 +56,13 @@ Usage:
     const url = args[0];
     const name = args[1] || "";
     if (!url) { console.error("Usage: opencatch add <url> [name]"); process.exit(1); }
-    const db = getDb();
-    const { project, crawl } = await onboardProject(db, { url, name });
-    console.log(`Added "${project.name}" (id=${project.id}, key=${project.project_key}, score=${crawl.score}/100)`);
+    try {
+      const db = getDb();
+      const { project, crawl } = await onboardProject(db, { url, name });
+      console.log(`Added "${project.name}" (id=${project.id}, key=${project.project_key}, score=${crawl.score}/100)`);
+    } finally {
+      await closeRvf();
+    }
     return;
   }
 
