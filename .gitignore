@@ -11,7 +11,8 @@ data/
 .mcp.json
 CLAUDE.md
 
-# OS / Node
+# OS / Node / Deploy
 .DS_Store
+.vercel
 node_modules/
 npm-debug.log*
