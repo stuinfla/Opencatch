@@ -53,11 +53,28 @@ function handleReservedShortLink() {
 function readUtms() {
   if (!isBrowser()) return {};
   const p = new URLSearchParams(globalThis.location.search);
-  return {
+  const fromUrl = {
     utm_source: p.get("utm_source") || "",
     utm_campaign: p.get("utm_campaign") || "",
     utm_content: p.get("utm_content") || ""
   };
+  try {
+    if (fromUrl.utm_source || fromUrl.utm_campaign || fromUrl.utm_content) {
+      sessionStorage.setItem("ock_utms", JSON.stringify(fromUrl));
+      return fromUrl;
+    }
+    const saved = sessionStorage.getItem("ock_utms");
+    if (saved) return JSON.parse(saved);
+  } catch {}
+  return fromUrl;
+}
+
+function safeRefHost() {
+  try {
+    return globalThis.document.referrer ? new URL(globalThis.document.referrer).hostname : "direct";
+  } catch {
+    return "direct";
+  }
 }
 
 function send(event, properties = {}, extra = {}) {
@@ -71,7 +88,7 @@ function send(event, properties = {}, extra = {}) {
     event,
     path: globalThis.location.pathname + globalThis.location.search,
     referrer: globalThis.document.referrer || "",
-    utm_source: utms.utm_source || (globalThis.document.referrer ? new URL(globalThis.document.referrer).hostname : "direct"),
+    utm_source: utms.utm_source || safeRefHost(),
     utm_campaign: utms.utm_campaign,
     utm_content: utms.utm_content,
     site: state.site,
@@ -152,13 +169,53 @@ function optOutCapturing() {
   state.optedOut = true;
 }
 
+async function getVariant(experiment = "hero_headline") {
+  if (!state.initialized || state.optedOut || !isBrowser()) return { experiment, variant: "A", copy: "" };
+  const cacheKey = `ock_ab_${experiment}`;
+  try {
+    const cached = localStorage.getItem(cacheKey);
+    if (cached) return JSON.parse(cached);
+  } catch {}
+  try {
+    const url = `${state.apiHost.replace(/\/$/, "")}/api/experiments/assign`;
+    const res = await fetch(url, {
+      method: "POST",
+      mode: "cors",
+      credentials: "omit",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      body: JSON.stringify({ projectKey: state.projectKey, experiment })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      try { localStorage.setItem(cacheKey, JSON.stringify(data)); } catch {}
+      return data;
+    }
+  } catch {}
+  return { experiment, variant: "A", copy: "" };
+}
+
+function trackConversion(experiment = "hero_headline", variant = "A") {
+  if (!state.initialized || state.optedOut || !isBrowser()) return;
+  const url = `${state.apiHost.replace(/\/$/, "")}/api/experiments/convert`;
+  fetch(url, {
+    method: "POST",
+    mode: "cors",
+    credentials: "omit",
+    headers: { "Content-Type": "text/plain;charset=UTF-8" },
+    body: JSON.stringify({ projectKey: state.projectKey, experiment, variant }),
+    keepalive: true
+  }).catch(() => {});
+}
+
 export const analytics = Object.freeze({
   init,
   trackEvent,
   setIdentity,
   resetIdentity,
   optInCapturing,
-  optOutCapturing
+  optOutCapturing,
+  getVariant,
+  trackConversion
 });
 
 if (isBrowser()) {

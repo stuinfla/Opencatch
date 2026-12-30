@@ -25,6 +25,7 @@ export function getDb(dbPath = DEFAULT_DB_PATH) {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   initSchema(db);
   if (dbPath === DEFAULT_DB_PATH) dbInstance = db;
   return db;
@@ -242,7 +243,99 @@ export function initSchema(db) {
       rating TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now'))
     );
+
+    -- OpenCatch v3.0.0 Tables
+    CREATE TABLE IF NOT EXISTS geo_prompts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      prompt TEXT NOT NULL,
+      sov_score INTEGER DEFAULT 0,
+      rvf_similarity INTEGER DEFAULT 0,
+      has_direct_answer INTEGER DEFAULT 0,
+      missing_block TEXT DEFAULT '',
+      suggested_snippet TEXT DEFAULT '',
+      last_checked TEXT DEFAULT (datetime('now')),
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(project_id, prompt)
+    );
+
+    CREATE TABLE IF NOT EXISTS experiments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT DEFAULT 'running',
+      variants_json TEXT NOT NULL DEFAULT '[]',
+      winner_variant TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(project_id, key)
+    );
+
+    CREATE TABLE IF NOT EXISTS revenue_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      stripe_event_id TEXT DEFAULT '',
+      payment_ref TEXT DEFAULT '',
+      amount_cents INTEGER NOT NULL DEFAULT 0,
+      currency TEXT DEFAULT 'usd',
+      customer_email TEXT DEFAULT '',
+      utm_source TEXT DEFAULT 'direct',
+      utm_campaign TEXT DEFAULT '',
+      experiment_key TEXT DEFAULT '',
+      variant_id TEXT DEFAULT '',
+      plan_name TEXT DEFAULT '',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_rev_stripe_evt ON revenue_events(stripe_event_id) WHERE stripe_event_id != '';
+
+    CREATE TABLE IF NOT EXISTS b2b_triggers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      entity_name TEXT NOT NULL,
+      signal_summary TEXT NOT NULL,
+      signal_url TEXT DEFAULT '',
+      custom_link TEXT DEFAULT '',
+      relevance_score INTEGER DEFAULT 0,
+      outreach_draft TEXT NOT NULL,
+      status TEXT DEFAULT 'new',
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(project_id, entity_name, signal_summary)
+    );
+
+    CREATE TABLE IF NOT EXISTS competitor_watches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      url TEXT NOT NULL,
+      last_title TEXT DEFAULT '',
+      last_h1 TEXT DEFAULT '',
+      last_pricing TEXT DEFAULT '',
+      last_hash TEXT DEFAULT '',
+      sitemap_count INTEGER DEFAULT 0,
+      last_diff TEXT DEFAULT 'Baseline captured',
+      counter_angle TEXT DEFAULT '',
+      last_checked TEXT DEFAULT (datetime('now')),
+      created_at TEXT DEFAULT (datetime('now')),
+      UNIQUE(project_id, url)
+    );
+
+    CREATE TABLE IF NOT EXISTS fix_prs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      repo_path TEXT DEFAULT '',
+      branch_name TEXT NOT NULL,
+      title TEXT NOT NULL,
+      fixes_count INTEGER DEFAULT 0,
+      patch_plan TEXT NOT NULL,
+      status TEXT DEFAULT 'ready',
+      created_at TEXT DEFAULT (datetime('now'))
+    );
   `);
+
+  // Safe idempotent column migrations for existing local SQLite databases
+  try { db.exec("ALTER TABLE revenue_events ADD COLUMN payment_ref TEXT DEFAULT ''"); } catch {}
+  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_rev_payment_ref ON revenue_events(project_id, payment_ref) WHERE payment_ref != ''");
 }
 
 export function createDefaultShortLinks(db, projectId, baseUrl) {

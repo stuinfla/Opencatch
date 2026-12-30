@@ -1,8 +1,10 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDb, generateProjectKey, slugify, createDefaultShortLinks } from "./db.mjs";
+import { assertPublicUrl } from "./engines/safeFetch.mjs";
 import { runLiveAudit } from "./engines/crawler.mjs";
 import { generateFoundation, buildTasks30, SUPPORTED_LANGUAGES } from "./engines/foundation.mjs";
 import { seedCommunityTargets, scanLiveConversations, autoSwapTargets } from "./engines/community.mjs";
@@ -14,10 +16,28 @@ import { answerCmoQuestion } from "./engines/cmoChat.mjs";
 import {
   indexProjectWorkspace,
   indexDocument,
+  deleteDocument,
   semanticQuery,
   recordSonaOutcome,
-  getIntelligenceTelemetry
+  getIntelligenceTelemetry,
+  purgeProjectIntelligence,
+  closeRvf
 } from "./engines/rvfIntelligence.mjs";
+import { seedGeoPrompts, runGeoRadarScan, buildLlmsTxtBlock } from "./engines/geoRadar.mjs";
+import { renderFounderWalkthroughMp4 } from "./engines/videoStudio.mjs";
+import {
+  seedDefaultExperiment,
+  createExperiment,
+  assignBanditVariant,
+  recordBanditConversion,
+  verifyStripeSignature,
+  processStripeWebhook,
+  getRevenueSummary
+} from "./engines/experiments.mjs";
+import { scanB2bTriggers } from "./engines/b2bTriggers.mjs";
+import { addAndScanCompetitor, rescanAllCompetitors } from "./engines/competitorRadar.mjs";
+import { generateFixPrPlan } from "./engines/autoPr.mjs";
+import { buildMorningExecutiveBrief, validateSocialPublish } from "./engines/executiveBrief.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -25,6 +45,49 @@ const PUBLIC_DIR = path.join(ROOT, "public");
 const SDK_DIR = path.join(ROOT, "sdk");
 const RENDERS_DIR = process.env.OPENCATCH_RENDERS_DIR || path.join(ROOT, "data/renders");
 const ADMIN_PASSWORD = process.env.OPENCATCH_ADMIN_PASSWORD || "";
+const SESSION_SECRET = crypto.createHash("sha256").update(process.env.OPENCATCH_SESSION_SECRET || ADMIN_PASSWORD || crypto.randomBytes(32)).digest();
+
+function signSessionToken(ttlMs = 7 * 86400 * 1000) {
+  const exp = Date.now() + ttlMs;
+  const payload = `oc_v3_${exp}`;
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  const m = payload.match(/^oc_v3_(\d+)$/);
+  if (!m || Number(m[1]) < Date.now()) return false;
+  const expected = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("hex");
+  return safeEqualStr(sig, expected);
+}
+
+const rateBuckets = new Map();
+function checkRateLimit(key, maxPerMin) {
+  const now = Date.now();
+  const win = 60_000;
+  const arr = (rateBuckets.get(key) || []).filter(t => now - t < win);
+  if (arr.length >= maxPerMin) return false;
+  arr.push(now);
+  rateBuckets.set(key, arr);
+  if (rateBuckets.size > 2000) {
+    // Evict only the oldest 200 keys instead of wiping all active buckets
+    let i = 0;
+    for (const k of rateBuckets.keys()) {
+      rateBuckets.delete(k);
+      if (++i >= 200) break;
+    }
+  }
+  return true;
+}
+
+function safeEqualStr(a, b) {
+  const ba = Buffer.from(String(a || ""), "utf8");
+  const bb = Buffer.from(String(b || ""), "utf8");
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -38,23 +101,23 @@ const MIME = {
   ".md": "text/markdown; charset=utf-8"
 };
 
-function json(res, status, data, corsOrigin = false) {
+function json(res, status, data, allowPublicCors = false) {
   const body = JSON.stringify(data);
-  const headers = { "Content-Type": "application/json; charset=utf-8" };
-  if (corsOrigin) {
-    headers["Access-Control-Allow-Origin"] = typeof corsOrigin === "string" ? corsOrigin : "*";
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin"
+  };
+  if (allowPublicCors) {
+    headers["Access-Control-Allow-Origin"] = "*";
     headers["Access-Control-Allow-Headers"] = "Content-Type, X-OpenCatch-Session-Id, X-OpenCatch-Distinct-Id";
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-    if (typeof corsOrigin === "string") {
-      headers["Access-Control-Allow-Credentials"] = "true";
-      headers["Vary"] = "Origin";
-    }
   }
   res.writeHead(status, headers);
   res.end(body);
 }
 
-async function readBody(req, maxBytes = 2 * 1024 * 1024) {
+async function readRawBody(req, maxBytes = 2 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const c of req) {
@@ -62,7 +125,11 @@ async function readBody(req, maxBytes = 2 * 1024 * 1024) {
     if (total > maxBytes) throw Object.assign(new Error("Request body too large"), { statusCode: 413 });
     chunks.push(c);
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readBody(req, maxBytes = 2 * 1024 * 1024) {
+  const raw = (await readRawBody(req, maxBytes)).trim();
   if (!raw) return {};
   try { return JSON.parse(raw); } catch {
     throw Object.assign(new Error("Invalid JSON body"), { statusCode: 400 });
@@ -77,17 +144,51 @@ function assertSafeHttpUrl(raw) {
   return u.toString();
 }
 
-function serveFile(res, filePath) {
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+function serveFile(req, res, filePath, allowedRoot, allowPublicCors = false) {
+  const resolved = path.resolve(filePath);
+  const rootResolved = path.resolve(allowedRoot);
+  if (!resolved.startsWith(rootResolved + path.sep) && resolved !== rootResolved) {
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    return res.end("Forbidden");
+  }
+  if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
     res.writeHead(404, { "Content-Type": "text/plain" });
     return res.end("Not found");
   }
-  const ext = path.extname(filePath);
-  res.writeHead(200, {
+  const ext = path.extname(resolved);
+  const stat = fs.statSync(resolved);
+  const headers = {
     "Content-Type": MIME[ext] || "application/octet-stream",
-    "Access-Control-Allow-Origin": "*"
-  });
-  fs.createReadStream(filePath).pipe(res);
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin"
+  };
+  if (ext === ".html") {
+    headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; media-src 'self'; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'";
+  }
+  if (allowPublicCors) headers["Access-Control-Allow-Origin"] = "*";
+
+  // HTTP 206 Byte-Range support for Safari/iOS <video> playback
+  if (ext === ".mp4") {
+    headers["Accept-Ranges"] = "bytes";
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (m) {
+        const start = m[1] ? Number(m[1]) : 0;
+        const end = m[2] ? Math.min(Number(m[2]), stat.size - 1) : stat.size - 1;
+        if (start <= end && start < stat.size) {
+          headers["Content-Range"] = `bytes ${start}-${end}/${stat.size}`;
+          headers["Content-Length"] = String(end - start + 1);
+          res.writeHead(206, headers);
+          return fs.createReadStream(resolved, { start, end }).pipe(res);
+        }
+      }
+    }
+    headers["Content-Length"] = String(stat.size);
+  }
+  res.writeHead(200, headers);
+  fs.createReadStream(resolved).pipe(res);
 }
 
 export async function onboardProject(db, input) {
@@ -150,15 +251,18 @@ export async function onboardProject(db, input) {
     taskStmt.run(project.id, t.phase, t.title, t.description, JSON.stringify(t.steps), t.action_tab, t.priority);
   }
 
-  // Seed Short Links, Account Health, Community Targets, Daily 20-Card Deck, and 7-Day Blog Calendar
+  // Seed Short Links, Account Health, Community Targets, Daily 20-Card Deck, Blog Calendar, GEO Prompts & Hero A/B Experiment
   createDefaultShortLinks(db, project.id, url);
   seedAccountHealth(db, project);
   seedCommunityTargets(db, project.id, foundation.keywords);
   generateDailyDeck(db, project, 20);
   seedBlogCalendar(db, project, foundation.keywords);
+  seedGeoPrompts(db, project);
+  seedDefaultExperiment(db, project);
 
-  // Index full project workspace into RuVector RVF HNSW store
+  // Index full project workspace into RuVector RVF HNSW store, then score initial GEO prompts
   await indexProjectWorkspace(project, crawl, foundation);
+  await runGeoRadarScan(db, project);
 
   return { project, crawl };
 }
@@ -195,17 +299,30 @@ analytics.trackEvent("signup", { method: "email" });
 analytics.trackEvent("payment_succeeded", { plan: "pro", amount: 49 });
 \`\`\`
 
-## 4. Built-In Short Links
-Any visit to \`/t\` (TikTok), \`/i\` (Instagram), \`/r\` (Reddit), \`/x\` (X), \`/y\` (YouTube), \`/l\` (LinkedIn) automatically redirects to \`/?utm_source=...&utm_campaign=opencatch\` and records attribution!
+## 4. Built-In Short Links & Stripe Revenue Attribution
+Any visit to \`/t\` (TikTok), \`/i\` (Instagram), \`/r\` (Reddit), \`/x\` (X), \`/y\` (YouTube), \`/l\` (LinkedIn) automatically redirects to \`/?utm_source=...&utm_campaign=opencatch\` and records attribution.
+
+To attribute real Stripe checkout dollars to channels and A/B variants, pass metadata when creating a Stripe Checkout Session and point your Stripe webhook to \`${origin}/api/webhooks/stripe\`:
+\`\`\`js
+metadata: { projectKey: "ock_pk_REPLACE_WITH_YOUR_KEY", utm_source, experiment: "hero_headline", variant }
+\`\`\`
 `;
 }
 
 function isAuthorized(req) {
   if (!ADMIN_PASSWORD) return true;
   const hdr = req.headers["x-opencatch-auth"] || "";
-  if (hdr === ADMIN_PASSWORD) return true;
+  if (hdr && safeEqualStr(hdr, ADMIN_PASSWORD)) return true;
   const cookie = String(req.headers.cookie || "");
-  return cookie.split(";").some(c => c.trim() === `oc_auth=${encodeURIComponent(ADMIN_PASSWORD)}`);
+  for (const part of cookie.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === "oc_sess") {
+      try {
+        if (verifySessionToken(decodeURIComponent(rest.join("=")))) return true;
+      } catch {}
+    }
+  }
+  return false;
 }
 
 let autoSeedPromise = null;
@@ -222,7 +339,7 @@ async function ensureAutoSeeded(db) {
       pricing: "$390/yr (<=50 units), $690/yr (51-150 units), $990/yr (151+ units) through Mar 31, 2027",
       founder_story: "Weekly dated rental listing check across 26 rental sites + NYC Prohibited Buildings List for Manhattan co-ops and condos.",
       brand_voice: "Calm, factual Manhattan co-op & condo board voice — zero hype, dated record.",
-      project_key: process.env.OPENCATCH_RENTALWATCH_KEY || "ock_pk_RRGPyWf7Wt1a-Xs9lJSqdwdhSj5doFeg"
+      project_key: process.env.OPENCATCH_RENTALWATCH_KEY || undefined
     }).catch(() => {}).finally(() => { autoSeedPromise = null; });
   }
   await autoSeedPromise;
@@ -230,6 +347,7 @@ async function ensureAutoSeeded(db) {
 
 export function createRequestHandler(dbPath) {
   const db = getDb(dbPath);
+  const trustProxy = process.env.OPENCATCH_TRUST_PROXY === "1" || process.env.VERCEL === "1";
 
   return async (req, res) => {
     try {
@@ -237,8 +355,10 @@ export function createRequestHandler(dbPath) {
       if (!rawReqUrl.startsWith("/") || rawReqUrl.startsWith("//")) {
         return json(res, 400, { error: "Invalid request URL" });
       }
-      const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "127.0.0.1:4310").replace(/[^\w.:-]/g, "");
-      const proto = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim() === "https" ? "https" : "http";
+      const rawHost = trustProxy ? (req.headers["x-forwarded-host"] || req.headers.host) : req.headers.host;
+      const hostHeader = String(rawHost || "127.0.0.1:4310").replace(/[^\w.:-]/g, "");
+      const rawProto = trustProxy ? String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim() : "http";
+      const proto = rawProto === "https" ? "https" : "http";
       const urlObj = new URL(rawReqUrl, `${proto}://${hostHeader}`);
       let pathname = urlObj.pathname;
       const basePrefix = pathname === "/opencatch" || pathname.startsWith("/opencatch/") ? "/opencatch" : "";
@@ -248,12 +368,13 @@ export function createRequestHandler(dbPath) {
       const origin = `${proto}://${hostHeader}${basePrefix}`;
 
       if (req.method === "OPTIONS") {
-        const isPublic = pathname === "/api/ingest" || pathname.startsWith("/sdk/") || pathname === "/agents.md";
-        return json(res, 204, {}, isPublic ? (req.headers.origin || true) : false);
+        const isPublic = pathname === "/api/ingest" || pathname.startsWith("/api/experiments/") || pathname.startsWith("/sdk/") || pathname === "/agents.md";
+        return json(res, 204, {}, isPublic);
       }
 
-      // Same-origin guard for mutating dashboard API calls (excludes public /api/ingest)
-      if (pathname.startsWith("/api/") && pathname !== "/api/ingest" && req.headers.origin) {
+      // Same-origin guard for mutating dashboard API calls (excludes public SDK/webhook endpoints)
+      const isPublicApi = pathname === "/api/ingest" || pathname === "/api/webhooks/stripe" || pathname.startsWith("/api/experiments/");
+      if (pathname.startsWith("/api/") && !isPublicApi && req.headers.origin) {
         const expectedHostOrigin = `${proto}://${hostHeader}`;
         if (req.headers.origin !== expectedHostOrigin) {
           return json(res, 403, { error: "Cross-origin access forbidden on dashboard API" });
@@ -262,36 +383,55 @@ export function createRequestHandler(dbPath) {
 
       await ensureAutoSeeded(db);
 
-      // Optional dashboard login endpoint when OPENCATCH_ADMIN_PASSWORD is set
+      // Optional dashboard login/logout endpoints when OPENCATCH_ADMIN_PASSWORD is set
+      const clientIp = String((trustProxy ? req.headers["x-forwarded-for"] : "") || req.socket?.remoteAddress || "local").split(",")[0].trim();
       if (pathname === "/api/auth/login" && req.method === "POST") {
+        if (!checkRateLimit(`login:${clientIp}`, 10)) return json(res, 429, { error: "Too many login attempts" });
+        if (!ADMIN_PASSWORD) return json(res, 200, { ok: true, authRequired: false });
         const body = await readBody(req);
-        if (!ADMIN_PASSWORD || body.password === ADMIN_PASSWORD) {
+        if (safeEqualStr(body.password, ADMIN_PASSWORD)) {
+          const token = signSessionToken();
           res.writeHead(200, {
             "Content-Type": "application/json; charset=utf-8",
-            "Set-Cookie": `oc_auth=${encodeURIComponent(ADMIN_PASSWORD)}; Path=/; HttpOnly; SameSite=Lax${proto === "https" ? "; Secure" : ""}`
+            "Set-Cookie": `oc_sess=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${proto === "https" ? "; Secure" : ""}`
           });
           return res.end(JSON.stringify({ ok: true }));
         }
         return json(res, 401, { error: "Invalid password" });
       }
+      if (pathname === "/api/auth/logout" && req.method === "POST") {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Set-Cookie": `oc_sess=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
       if (pathname === "/api/auth/status" && req.method === "GET") {
         return json(res, 200, { authRequired: Boolean(ADMIN_PASSWORD), authenticated: isAuthorized(req) });
       }
 
-      // Protect dashboard project APIs when OPENCATCH_ADMIN_PASSWORD is configured
-      if (pathname.startsWith("/api/projects") && !isAuthorized(req)) {
-        return json(res, 401, { error: "Authentication required" });
+      // Fail-closed in cloud/production if OPENCATCH_ADMIN_PASSWORD is unset (unless explicitly opted out)
+      const isPrivateRoute = pathname.startsWith("/api/projects") || pathname === "/api/brief" || pathname.startsWith("/renders/");
+      if (isPrivateRoute) {
+        const isCloudProd = process.env.VERCEL === "1" || process.env.NODE_ENV === "production";
+        if (isCloudProd && !ADMIN_PASSWORD && process.env.OPENCATCH_ALLOW_PUBLIC_NO_AUTH !== "1") {
+          return json(res, 503, { error: "OPENCATCH_ADMIN_PASSWORD must be configured in production (or set OPENCATCH_ALLOW_PUBLIC_NO_AUTH=1 for preview)." });
+        }
+        if (!isAuthorized(req)) {
+          return json(res, 401, { error: "Authentication required" });
+        }
       }
       // Static SDK & Agents Install Guide
       if (pathname === "/agents.md") {
         res.writeHead(200, { "Content-Type": "text/markdown; charset=utf-8", "Access-Control-Allow-Origin": "*" });
         return res.end(buildAgentsMd(origin));
       }
-      if (pathname === "/sdk/opencatch.js") return serveFile(res, path.join(SDK_DIR, "opencatch.js"));
-      if (pathname === "/sdk/opencatch-server.mjs") return serveFile(res, path.join(SDK_DIR, "opencatch-server.mjs"));
+      if (pathname === "/sdk/opencatch.js") return serveFile(req, res, path.join(SDK_DIR, "opencatch.js"), SDK_DIR, true);
+      if (pathname === "/sdk/opencatch-server.mjs") return serveFile(req, res, path.join(SDK_DIR, "opencatch-server.mjs"), SDK_DIR, true);
       if (pathname.startsWith("/renders/")) {
         const fname = path.basename(pathname);
-        return serveFile(res, path.join(RENDERS_DIR, fname));
+        if (!fname.endsWith(".mp4")) return json(res, 403, { error: "Only .mp4 renders allowed" });
+        return serveFile(req, res, path.join(RENDERS_DIR, fname), RENDERS_DIR, false);
       }
 
       // Live Short-Link Redirector (/r/:projectSlug/:code)
@@ -316,21 +456,65 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "2.0.0", engine: intel.engine, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.0.0", engine: intel.engine, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
-      // Analytics Ingest (Public SDK Endpoint — CORS allowed) + SONA conversion reward loop
+      // Portfolio 60-Second Morning Executive Brief
+      if (pathname === "/api/brief" && req.method === "GET") {
+        if (!isAuthorized(req)) return json(res, 401, { error: "Authentication required" });
+        return json(res, 200, await buildMorningExecutiveBrief(db));
+      }
+
+      // Public Stripe Revenue Attribution Webhook (FAIL-CLOSED HMAC-SHA256 verified)
+      if (pathname === "/api/webhooks/stripe" && req.method === "POST") {
+        const raw = await readRawBody(req);
+        const secret = process.env.STRIPE_WEBHOOK_SECRET || "";
+        if (!verifyStripeSignature(raw, req.headers["stripe-signature"], secret)) {
+          return json(res, 401, { error: "Invalid or missing Stripe webhook signature" });
+        }
+        let evt;
+        try { evt = JSON.parse(raw || "{}"); } catch { return json(res, 400, { error: "Invalid JSON" }); }
+        return json(res, 200, await processStripeWebhook(db, evt));
+      }
+
+      // Public SONA Multi-Armed Bandit A/B Assignment & Conversion Endpoints (rate-limited, no client revenue spoofing)
+      if (pathname === "/api/experiments/assign" && (req.method === "GET" || req.method === "POST")) {
+        if (!checkRateLimit(`ab:${clientIp}`, 120)) return json(res, 429, { error: "Rate limit exceeded" }, true);
+        const body = req.method === "POST" ? await readBody(req) : {};
+        const pKey = body.projectKey || urlObj.searchParams.get("projectKey") || "";
+        const expKey = body.experiment || urlObj.searchParams.get("experiment") || "hero_headline";
+        return json(res, 200, assignBanditVariant(db, pKey, expKey, { recordImpression: req.method === "POST" }), true);
+      }
+      if (pathname === "/api/experiments/convert" && req.method === "POST") {
+        if (!checkRateLimit(`ab_conv:${clientIp}`, 60)) return json(res, 429, { error: "Rate limit exceeded" }, true);
+        const body = await readBody(req);
+        const proj = db.prepare("SELECT * FROM projects WHERE project_key = ?").get(body.projectKey || "");
+        if (!proj) return json(res, 401, { error: "Invalid projectKey" }, true);
+        const resConv = await recordBanditConversion(db, {
+          projectId: proj.id,
+          projectName: proj.name,
+          experimentKey: String(body.experiment || "hero_headline"),
+          variantId: String(body.variant || ""),
+          revenueCents: 0,
+          emitSona: false
+        });
+        return json(res, 200, resConv, true);
+      }
+
+      // Analytics Ingest (Public SDK Endpoint — CORS *, rate-limited) + SONA conversion reward loop
       if (pathname === "/api/ingest" && req.method === "POST") {
+        if (!checkRateLimit(`ingest:${clientIp}`, 180)) return json(res, 429, { error: "Rate limit exceeded" }, true);
         const body = await readBody(req);
         const result = ingestEvent(db, body);
+        const proj = db.prepare("SELECT name FROM projects WHERE id = ?").get(result.project_id);
         const ev = String(body.event || body.event_name || "");
         const ch = String(body.utm_source || body.properties?.utm_source || "direct");
         if (["signup", "signed_up", "account_created"].includes(ev)) {
-          await recordSonaOutcome({ projectId: result.project_id, kind: "conversion", channel: ch, reward: 1.0, summary: `Signup converted via ${ch}` });
+          await recordSonaOutcome({ projectId: result.project_id, projectName: proj?.name || "", kind: "conversion", channel: ch, reward: 1.0, summary: `Signup converted via ${ch}` });
         } else if (["payment_succeeded", "subscription_started", "purchase", "paid"].includes(ev)) {
-          await recordSonaOutcome({ projectId: result.project_id, kind: "revenue", channel: ch, reward: 2.0, summary: `Paid customer converted via ${ch}` });
+          await recordSonaOutcome({ projectId: result.project_id, projectName: proj?.name || "", kind: "revenue", channel: ch, reward: 2.0, summary: `Paid customer converted via ${ch}` });
         }
-        return json(res, 200, result, req.headers.origin || true);
+        return json(res, 200, result, true);
       }
 
       // Projects CRUD
@@ -361,9 +545,10 @@ export function createRequestHandler(dbPath) {
         const project = db.prepare("SELECT * FROM projects WHERE id = ?").get(projectId);
         if (!project) return json(res, 404, { error: "Project not found" });
 
-        // Delete project
+        // Delete project (and purge its RVF vectors & SONA entries)
         if (!sub && req.method === "DELETE") {
           db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
+          await purgeProjectIntelligence(projectId);
           return json(res, 200, { ok: true });
         }
 
@@ -371,7 +556,7 @@ export function createRequestHandler(dbPath) {
         if (!sub && req.method === "PATCH") {
           const body = await readBody(req);
           const safeName = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
-          const safeUrl = typeof body.url === "string" && body.url.trim() ? assertSafeHttpUrl(body.url) : null;
+          const safeUrl = typeof body.url === "string" && body.url.trim() ? await assertPublicUrl(body.url) : null;
           db.prepare(`
             UPDATE projects SET
               name = COALESCE(?, name),
@@ -411,7 +596,99 @@ export function createRequestHandler(dbPath) {
           const analytics = getAnalyticsOverview(db, projectId);
           const chat = db.prepare("SELECT * FROM cmo_messages WHERE project_id = ? ORDER BY id ASC").all(projectId);
           const intelligence = await getIntelligenceTelemetry(projectId);
-          return json(res, 200, { project, docs, tasks, audits, targets, catches, deck, media, blogs, health, analytics, chat, intelligence, origin });
+          seedGeoPrompts(db, project);
+          seedDefaultExperiment(db, project);
+          const geoPrompts = db.prepare("SELECT * FROM geo_prompts WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const experiments = db.prepare("SELECT * FROM experiments WHERE project_id = ? ORDER BY id DESC").all(projectId);
+          const revenue = getRevenueSummary(db, projectId);
+          const b2bTriggers = db.prepare("SELECT * FROM b2b_triggers WHERE project_id = ? ORDER BY relevance_score DESC, id DESC LIMIT 30").all(projectId);
+          const competitors = db.prepare("SELECT * FROM competitor_watches WHERE project_id = ? ORDER BY id DESC").all(projectId);
+          const fixPrs = db.prepare("SELECT * FROM fix_prs WHERE project_id = ? ORDER BY id DESC LIMIT 10").all(projectId);
+          const llmsBlock = buildLlmsTxtBlock(project, geoPrompts);
+          return json(res, 200, {
+            project, docs, tasks, audits, targets, catches, deck, media, blogs, health,
+            analytics, chat, intelligence, geoPrompts, llmsBlock, experiments, revenue,
+            b2bTriggers, competitors, fixPrs, origin
+          });
+        }
+
+        // v3.0: GEO Citation Readiness Radar
+        if (sub === "geo-radar/scan" && req.method === "POST") {
+          return json(res, 200, await runGeoRadarScan(db, project));
+        }
+        if (sub === "geo-radar/prompts" && req.method === "POST") {
+          const body = await readBody(req);
+          const promptText = String(body.prompt || "").trim();
+          if (!promptText) return json(res, 400, { error: "Prompt is required" });
+          const dup = db.prepare("SELECT id FROM geo_prompts WHERE project_id = ? AND prompt = ?").get(projectId, promptText);
+          if (!dup) db.prepare("INSERT INTO geo_prompts (project_id, prompt) VALUES (?, ?)").run(projectId, promptText);
+          return json(res, 201, await runGeoRadarScan(db, project));
+        }
+        const geoDelM = sub.match(/^geo-radar\/prompts\/(\d+)$/);
+        if (geoDelM && req.method === "DELETE") {
+          db.prepare("DELETE FROM geo_prompts WHERE id = ? AND project_id = ?").run(Number(geoDelM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+
+        // v3.0: Narrated Founder Video Studio (Live Capture + Voice + QR End Card MP4)
+        if (sub === "video-studio/render" && req.method === "POST") {
+          const body = await readBody(req);
+          const result = await renderFounderWalkthroughMp4(project, body, RENDERS_DIR);
+          return json(res, 200, { ok: true, ...result, rendered_mp4: `/renders/${result.filename}` });
+        }
+
+        // v3.0: SONA Multi-Armed Bandit A/B Experiments + Simulated Revenue Test
+        if (sub === "experiments" && req.method === "POST") {
+          const body = await readBody(req);
+          return json(res, 201, { experiment: createExperiment(db, projectId, body) });
+        }
+        const expSimM = sub.match(/^experiments\/([a-z0-9_-]+)\/simulate$/i);
+        if (expSimM && req.method === "POST") {
+          const expKey = expSimM[1];
+          const assigned = assignBanditVariant(db, project.project_key, expKey);
+          // Isolated sandbox simulation: never emits fake signals to global SONA or AgentDB!
+          const conv = await recordBanditConversion(db, { projectId, projectName: project.name, experimentKey: expKey, variantId: assigned.variant, revenueCents: 0, emitSona: false });
+          return json(res, 200, { ok: true, simulated: true, assigned, conversion: conv });
+        }
+
+        // v3.0: B2B Buyer Trigger Radar
+        if (sub === "b2b-triggers/scan" && req.method === "POST") {
+          const resScan = await scanB2bTriggers(db, project);
+          const b2bTriggers = db.prepare("SELECT * FROM b2b_triggers WHERE project_id = ? ORDER BY relevance_score DESC, id DESC LIMIT 30").all(projectId);
+          return json(res, 200, { ...resScan, b2bTriggers });
+        }
+        const trigM = sub.match(/^b2b-triggers\/(\d+)$/);
+        if (trigM && req.method === "PATCH") {
+          const body = await readBody(req);
+          db.prepare("UPDATE b2b_triggers SET status = COALESCE(?, status), outreach_draft = COALESCE(?, outreach_draft) WHERE id = ? AND project_id = ?")
+            .run(body.status ?? null, body.outreach_draft ?? null, Number(trigM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+
+        // v3.0: Live Competitor Diffing & Pricing Radar
+        if (sub === "competitors" && req.method === "POST") {
+          const body = await readBody(req);
+          return json(res, 201, await addAndScanCompetitor(db, project, body));
+        }
+        if (sub === "competitors/scan" && req.method === "POST") {
+          return json(res, 200, { results: await rescanAllCompetitors(db, project) });
+        }
+        const compDelM = sub.match(/^competitors\/(\d+)$/);
+        if (compDelM && req.method === "DELETE") {
+          db.prepare("DELETE FROM competitor_watches WHERE id = ? AND project_id = ?").run(Number(compDelM[1]), projectId);
+          return json(res, 200, { ok: true });
+        }
+
+        // v3.0: Autonomous "Detect -> Fix -> Open PR" Safe Patch Plan
+        if (sub === "auto-pr/generate" && req.method === "POST") {
+          const body = await readBody(req);
+          return json(res, 201, { fixPr: generateFixPrPlan(db, project, body.repo_path || "") });
+        }
+
+        // v3.0: 1-Click social-publish validation bridge
+        if (sub === "social-publish/validate" && req.method === "POST") {
+          const body = await readBody(req);
+          return json(res, 200, await validateSocialPublish({ platform: body.platform || "linkedin", text: body.text || "", dryRun: true }));
         }
 
         // RuVector & SONA Intelligence Endpoints
@@ -568,6 +845,7 @@ export function createRequestHandler(dbPath) {
           if (blogM[2] === "generate" && req.method === "POST") {
             const gen = buildSeoGeoArticle(project, post.title, post.target_keyword);
             db.prepare("UPDATE blog_posts SET content_md = ?, word_count = ?, schema_json = ?, status = 'draft' WHERE id = ?").run(gen.md, gen.words, JSON.stringify(gen.schema), blogId);
+            await indexDocument({ id: `p${projectId}:blog:${blogId}`, projectId, kind: "blog", title: post.title, text: gen.md.slice(0, 1500) });
             return json(res, 200, { ok: true, word_count: gen.words });
           }
           if (req.method === "PATCH") {
@@ -578,6 +856,7 @@ export function createRequestHandler(dbPath) {
           }
           if (req.method === "DELETE") {
             db.prepare("DELETE FROM blog_posts WHERE id = ?").run(blogId);
+            await deleteDocument(`p${projectId}:blog:${blogId}`);
             return json(res, 200, { ok: true });
           }
         }
@@ -598,7 +877,9 @@ export function createRequestHandler(dbPath) {
         // Analytics: User Journey & Test Funnel Event
         const journeyM = sub.match(/^analytics\/journey\/(.+)$/);
         if (journeyM && req.method === "GET") {
-          return json(res, 200, getUserJourney(db, projectId, decodeURIComponent(journeyM[1])));
+          let uid;
+          try { uid = decodeURIComponent(journeyM[1]); } catch { return json(res, 400, { error: "Malformed userId" }); }
+          return json(res, 200, getUserJourney(db, projectId, uid));
         }
         if (sub === "analytics/test-funnel" && req.method === "POST") {
           const uid = `user_${Date.now().toString(36)}`;
@@ -643,9 +924,11 @@ export function createRequestHandler(dbPath) {
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         filePath = path.join(PUBLIC_DIR, "index.html");
       }
-      return serveFile(res, filePath);
+      return serveFile(req, res, filePath, PUBLIC_DIR, false);
     } catch (err) {
-      return json(res, err.statusCode || 500, { error: err.message || "Internal server error" });
+      const code = err.statusCode || 500;
+      if (code >= 500) console.error("[OpenCatch 500]", err.message);
+      return json(res, code, { error: code >= 500 ? "Internal server error" : (err.message || "Bad request") });
     }
   };
 }
@@ -657,11 +940,22 @@ export function createServer(dbPath) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 4310);
   const host = process.env.HOST || "127.0.0.1";
+  if (host !== "127.0.0.1" && host !== "localhost" && !ADMIN_PASSWORD && process.env.OPENCATCH_ALLOW_PUBLIC_NO_AUTH !== "1") {
+    console.error("Refusing to bind non-loopback host without OPENCATCH_ADMIN_PASSWORD set.");
+    process.exit(1);
+  }
   const server = createServer();
   server.listen(port, host, () => {
-    console.log(`OpenCatch v2.0.0 (RuVector RVF + SONA + AgentDB) running at http://${host}:${port}`);
+    console.log(`OpenCatch v3.0.0 (RuVector RVF + SONA + GEO Radar + Video Studio + Revenue A/B) running at http://${host}:${port}`);
     console.log(`  • Dashboard:  http://${host}:${port}/`);
     console.log(`  • SDK:        http://${host}:${port}/sdk/opencatch.js`);
     console.log(`  • Install MD: http://${host}:${port}/agents.md`);
   });
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, async () => {
+      server.close();
+      await closeRvf().catch(() => {});
+      process.exit(0);
+    });
+  }
 }
