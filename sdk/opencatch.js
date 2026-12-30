@@ -81,11 +81,15 @@ function send(event, properties = {}, extra = {}) {
   });
   const url = `${state.apiHost.replace(/\/$/, "")}/api/ingest`;
   try {
-    if (navigator.sendBeacon) {
-      navigator.sendBeacon(url, new Blob([body], { type: "application/json" }));
-    } else {
-      fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true }).catch(() => {});
-    }
+    // Use CORS-safelisted text/plain + credentials: omit + keepalive so cross-origin tracking needs zero preflight and survives navigation
+    fetch(url, {
+      method: "POST",
+      mode: "cors",
+      credentials: "omit",
+      headers: { "Content-Type": "text/plain;charset=UTF-8" },
+      body,
+      keepalive: true
+    }).catch(() => {});
   } catch {}
 }
 

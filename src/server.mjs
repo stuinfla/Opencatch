@@ -38,13 +38,17 @@ const MIME = {
   ".md": "text/markdown; charset=utf-8"
 };
 
-function json(res, status, data, allowCors = false) {
+function json(res, status, data, corsOrigin = false) {
   const body = JSON.stringify(data);
   const headers = { "Content-Type": "application/json; charset=utf-8" };
-  if (allowCors) {
-    headers["Access-Control-Allow-Origin"] = "*";
+  if (corsOrigin) {
+    headers["Access-Control-Allow-Origin"] = typeof corsOrigin === "string" ? corsOrigin : "*";
     headers["Access-Control-Allow-Headers"] = "Content-Type, X-OpenCatch-Session-Id, X-OpenCatch-Distinct-Id";
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+    if (typeof corsOrigin === "string") {
+      headers["Access-Control-Allow-Credentials"] = "true";
+      headers["Vary"] = "Origin";
+    }
   }
   res.writeHead(status, headers);
   res.end(body);
@@ -245,7 +249,7 @@ export function createRequestHandler(dbPath) {
 
       if (req.method === "OPTIONS") {
         const isPublic = pathname === "/api/ingest" || pathname.startsWith("/sdk/") || pathname === "/agents.md";
-        return json(res, 204, {}, isPublic);
+        return json(res, 204, {}, isPublic ? (req.headers.origin || true) : false);
       }
 
       // Same-origin guard for mutating dashboard API calls (excludes public /api/ingest)
@@ -326,7 +330,7 @@ export function createRequestHandler(dbPath) {
         } else if (["payment_succeeded", "subscription_started", "purchase", "paid"].includes(ev)) {
           await recordSonaOutcome({ projectId: result.project_id, kind: "revenue", channel: ch, reward: 2.0, summary: `Paid customer converted via ${ch}` });
         }
-        return json(res, 200, result, true);
+        return json(res, 200, result, req.headers.origin || true);
       }
 
       // Projects CRUD
