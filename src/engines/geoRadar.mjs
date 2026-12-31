@@ -153,12 +153,12 @@ async function discoverLatestGeminiModels(apiKey) {
           const va = parseGeminiVer(a);
           const vb = parseGeminiVer(b);
           if (vb !== va) return vb - va;
+          const tier = (n) => /hydrogen/i.test(n) ? 4 : /flash(?!.*lite)/i.test(n) ? 3 : /neon|flash-lite/i.test(n) ? 2 : /argon|carbon|helium|pro/i.test(n) ? 0 : 1;
+          const td = tier(b) - tier(a);
+          if (td !== 0) return td;
           const aStable = /preview/i.test(a) ? 0 : 1;
           const bStable = /preview/i.test(b) ? 0 : 1;
-          if (bStable !== aStable) return bStable - aStable;
-          const aFlash = /flash/i.test(a) ? 1 : 0;
-          const bFlash = /flash/i.test(b) ? 1 : 0;
-          return bFlash - aFlash;
+          return bStable - aStable;
         });
       const list = [...new Set([...discovered, ...configured, "gemini-flash-latest"])];
       cachedLiveGeminiModels = list;
@@ -191,14 +191,18 @@ async function probeLiveGeminiCitation(prompt, project) {
       model = m;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       try {
+        const body = {
+          contents: [{ parts: [{ text: `Answer concisely with specific recommended tools/services and source URLs: ${prompt}` }] }],
+          tools: [{ google_search: {} }]
+        };
+        if (/gemini-4/i.test(m)) {
+          body.generationConfig = { thinkingConfig: { thinkingLevel: "low" } };
+        }
         res = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: `Answer concisely with specific recommended tools/services and source URLs: ${prompt}` }] }],
-            tools: [{ google_search: {} }]
-          }),
-          signal: AbortSignal.timeout(12000)
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(20000)
         });
         if (res.ok) {
           cachedWorkingGeminiModel = m;
@@ -264,15 +268,20 @@ export async function runGeoRadarScan(db, project, options = {}) {
   const results = [];
   const answerMap = new Map();
 
-  for (const row of prompts) {
+  // Run all prompt vector lookups + live AI probes in parallel so a 5-prompt scan finishes in ~14s (fits Vercel 30s!)
+  const probedRows = await Promise.all(prompts.map(async (row) => {
     const hits = await semanticQuery(row.prompt, {
       projectId: project.id,
       includeGlobal: false,
       excludeKinds: ["geo_radar", "winning_pattern", "brief", "audience", "competitors", "launch_plan", "blog_draft"],
       k: 5
     });
-    const topSim = hits[0] ? Math.round(hits[0].similarity * 100) : 0;
     const probe = runLiveProbe ? await probeLiveAiEngines(row.prompt, project) : { attempted: false, engine: "untested (local)", cited: -1, urls: [] };
+    return { row, hits, probe };
+  }));
+
+  for (const { row, hits, probe } of probedRows) {
+    const topSim = hits[0] ? Math.round(hits[0].similarity * 100) : 0;
 
     // 55 pts technical crawlability + 45 pts prompt-specific content coverage (+5 bonus if verified live-cited)
     let readiness = Math.round(aiBotsOk * 5);
