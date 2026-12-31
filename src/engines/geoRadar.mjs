@@ -31,7 +31,7 @@ function cleanAccountEnv() {
 async function probeAccountCli(engineName, bin, args, domain, brandLower) {
   try {
     const { stdout } = await execFileAsync(bin, args, {
-      timeout: 22000,
+      timeout: 35000,
       maxBuffer: 1024 * 1024,
       env: cleanAccountEnv(),
       cwd: os.tmpdir()
@@ -47,8 +47,8 @@ async function probeAccountCli(engineName, bin, args, domain, brandLower) {
 
 /**
  * Subscription-Account-First Multi-Engine Live GEO Probe:
- * 1. Local Mac: Uses logged-in flat-rate Claude + Gemini + ChatGPT/Codex CLI accounts ($0 API cost).
- * 2. Cloud/Vercel fallback: Uses Gemini Search Grounding via GOOGLE_GEMINI_KEY when CLIs are absent.
+ * 1. Local Mac: Uses logged-in flat-rate Claude (--setting-sources "" ~1s) + Gemini + ChatGPT/Codex CLI accounts ($0 API cost).
+ * 2. Cloud/Vercel fallback: Dynamically discovers the newest Gemini model via /v1beta/models (zero hardcoded legacy IDs).
  */
 async function probeLiveAiEngines(prompt, project) {
   if (process.env.OPENCATCH_DISABLE_LIVE_GEO_PROBE === "1") {
@@ -64,7 +64,7 @@ async function probeLiveAiEngines(prompt, project) {
     const geminiBin = findCli("gemini");
     const codexBin = findCli("codex");
     const jobs = [];
-    if (claudeBin) jobs.push(probeAccountCli("claude", claudeBin, ["-p", q, "--output-format", "text"], domain, brandLower));
+    if (claudeBin) jobs.push(probeAccountCli("claude", claudeBin, ["-p", q, "--output-format", "text", "--setting-sources", ""], domain, brandLower));
     if (geminiBin) jobs.push(probeAccountCli("gemini", geminiBin, ["--skip-trust", "-p", q], domain, brandLower));
     if (codexBin) jobs.push(probeAccountCli("chatgpt", codexBin, ["exec", q], domain, brandLower));
 
@@ -84,7 +84,7 @@ async function probeLiveAiEngines(prompt, project) {
     }
   }
 
-  // 2. Cloud/Vercel fallback: Gemini Search Grounding via Vercel env GOOGLE_GEMINI_KEY
+  // 2. Cloud/Vercel fallback: Dynamic newest-model Gemini Search Grounding via GOOGLE_GEMINI_KEY
   return probeLiveGeminiCitation(prompt, project);
 }
 
@@ -113,9 +113,64 @@ export function seedGeoPrompts(db, project) {
   for (const p of prompts) stmt.run(project.id, p);
 }
 
+let cachedLiveGeminiModels = null;
+let cachedLiveGeminiAt = 0;
+let cachedWorkingGeminiModel = "";
+
+function parseGeminiVer(name) {
+  const m = String(name || "").match(/gemini-(\d+)(?:\.(\d+))?/i);
+  if (!m) return 0;
+  return Number(m[1]) * 100 + Number(m[2] || 0);
+}
+
 /**
- * Live AI-Engine Citation Probe via Gemini Search Grounding (when GOOGLE_GEMINI_KEY is available).
- * Returns real grounded citations & whether project's domain or brand was actually cited.
+ * Dynamically discovers the newest live generateContent Gemini models from /v1beta/models
+ * (cached 1h) — ZERO hardcoded legacy model strings ever!
+ */
+async function discoverLatestGeminiModels(apiKey) {
+  if (cachedLiveGeminiModels && (Date.now() - cachedLiveGeminiAt) < 3600_000) {
+    return cachedWorkingGeminiModel
+      ? [cachedWorkingGeminiModel, ...cachedLiveGeminiModels.filter(m => m !== cachedWorkingGeminiModel)]
+      : cachedLiveGeminiModels;
+  }
+  const configured = [
+    process.env.OPENCATCH_GEO_MODEL,
+    getModelId("GEMINI_MODEL_FAST", "gemini", "fast", ""),
+    getModelId("GEMINI_MODEL_BALANCED", "gemini", "balanced", "")
+  ].filter(Boolean);
+
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`, {
+      signal: AbortSignal.timeout(6000)
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const discovered = (data.models || [])
+        .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+        .map(m => String(m.name || "").replace(/^models\//, ""))
+        .filter(n => /^gemini-/i.test(n) && !/tts|image|embedding|aqa|nano|customtools/i.test(n))
+        .sort((a, b) => {
+          const va = parseGeminiVer(a);
+          const vb = parseGeminiVer(b);
+          if (vb !== va) return vb - va;
+          const aStable = /preview/i.test(a) ? 0 : 1;
+          const bStable = /preview/i.test(b) ? 0 : 1;
+          if (bStable !== aStable) return bStable - aStable;
+          const aFlash = /flash/i.test(a) ? 1 : 0;
+          const bFlash = /flash/i.test(b) ? 1 : 0;
+          return bFlash - aFlash;
+        });
+      const list = [...new Set([...discovered, ...configured, "gemini-flash-latest"])];
+      cachedLiveGeminiModels = list;
+      cachedLiveGeminiAt = Date.now();
+      return list;
+    }
+  } catch {}
+  return [...new Set([...configured, "gemini-flash-latest"])];
+}
+
+/**
+ * Live AI-Engine Citation Probe via Gemini Search Grounding (dynamic newest-model discovery).
  */
 async function probeLiveGeminiCitation(prompt, project) {
   if (process.env.OPENCATCH_DISABLE_LIVE_GEO_PROBE === "1") {
@@ -125,28 +180,34 @@ async function probeLiveGeminiCitation(prompt, project) {
   if (!apiKey) {
     return { attempted: false, engine: "untested (no API key)", cited: -1, urls: [] };
   }
-  const configured = getModelId("OPENCATCH_GEO_MODEL", "gemini", "fast", "gemini-2.5-flash");
-  const candidates = [...new Set([process.env.OPENCATCH_GEO_MODEL, "gemini-2.5-flash", configured].filter(Boolean))];
+  const candidates = (await discoverLatestGeminiModels(apiKey)).slice(0, 6);
   const domain = String(project.url || "").replace(/^https?:\/\/(www\.)?/i, "").split("/")[0].toLowerCase();
   const brandLower = String(project.name || "").toLowerCase();
 
   try {
     let res = null;
-    let model = candidates[0];
+    let model = candidates[0] || "gemini-flash-latest";
     for (const m of candidates) {
       model = m;
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: `Answer concisely with specific recommended tools/services and source URLs: ${prompt}` }] }],
-          tools: [{ google_search: {} }]
-        }),
-        signal: AbortSignal.timeout(12000)
-      });
-      if (res.ok) break;
-      if (res.status !== 404) break;
+      try {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: `Answer concisely with specific recommended tools/services and source URLs: ${prompt}` }] }],
+            tools: [{ google_search: {} }]
+          }),
+          signal: AbortSignal.timeout(12000)
+        });
+        if (res.ok) {
+          cachedWorkingGeminiModel = m;
+          break;
+        }
+        if (res.status !== 404 && res.status !== 400) break;
+      } catch {
+        continue;
+      }
     }
     if (!res || !res.ok) {
       return { attempted: true, engine: `gemini-probe-http-${res?.status || 0}`, cited: -1, urls: [] };
