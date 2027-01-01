@@ -2,18 +2,41 @@ import { scoreThreadRelevance, getSonaWeights } from "./rvfIntelligence.mjs";
 
 const UA = "OpenCatch/2.0 (local-first RuVector growth tool; contact: local)";
 
-export function seedCommunityTargets(db, projectId, keywords = []) {
-  const subs = ["SaaS", "Entrepreneur", "indiehackers", "SideProject", "startups", "marketing"];
+export function seedCommunityTargets(db, projectId, keywords = [], project = null) {
+  const hay = `${project?.name || ""} ${project?.url || ""} ${project?.category || ""}`.toLowerCase();
+  let subs = ["smallbusiness", "Entrepreneur", "business", "marketing"];
+  let seededKeywords = keywords.slice(0, 6);
+  if (/appealarmor|appeal|insurance|denial|healthcare/.test(hay)) {
+    subs = ["HealthInsurance", "MedicalBill", "Insurance", "personalfinance", "ChronicIllness", "healthcare"];
+    seededKeywords = [
+      "health insurance claim denied appeal",
+      "not medically necessary denied",
+      "prior authorization denied",
+      "ERISA external review appeal",
+      "insurance denied MRI surgery",
+      "medical bill appeal letter"
+    ];
+  } else if (/rentalwatch|co-op|condo|local law 18|airbnb/.test(hay)) {
+    subs = ["nyc", "NYCapartments", "AskNYC", "HOA", "PropertyManagement", "realestateinvesting"];
+    seededKeywords = [
+      "NYC Local Law 18 illegal Airbnb",
+      "co-op board unauthorized short term rental",
+      "condo illegal sublet monitoring",
+      "NYC Prohibited Buildings List",
+      "property manager Airbnb violation",
+      "OSE $5000 short term rental fine"
+    ];
+  }
   const stmt = db.prepare(`
     INSERT INTO community_targets (project_id, platform, target_type, value, user_added, performance_score)
     VALUES (?, ?, ?, ?, 0, ?)
   `);
-  subs.forEach((s, i) => stmt.run(projectId, "reddit", "subreddit", `r/${s}`, 82 - i * 4));
-  (keywords.slice(0, 6)).forEach((kw, i) => {
-    stmt.run(projectId, "reddit", "keyword", kw, 85 - i * 3);
-    stmt.run(projectId, "x", "keyword", kw, 80 - i * 3);
-    stmt.run(projectId, "threads", "topic", kw, 78 - i * 3);
-    stmt.run(projectId, "linkedin", "topic", kw, 84 - i * 2);
+  subs.forEach((s, i) => stmt.run(projectId, "reddit", "subreddit", `r/${s}`, 90 - i * 3));
+  seededKeywords.forEach((kw, i) => {
+    stmt.run(projectId, "reddit", "keyword", kw, 90 - i * 3);
+    stmt.run(projectId, "x", "keyword", kw, 84 - i * 3);
+    stmt.run(projectId, "threads", "topic", kw, 82 - i * 3);
+    stmt.run(projectId, "linkedin", "topic", kw, 86 - i * 2);
   });
 }
 

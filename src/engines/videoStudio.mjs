@@ -134,7 +134,7 @@ export async function renderFounderWalkthroughMp4(project, options = {}, outputD
   ];
 
   const scenes = rawScenes.map(s => ({
-    kicker: String(s.kicker || "OPENCATCH").slice(0, 32),
+    kicker: String(s.kicker || project.name || "LIVE").toUpperCase().slice(0, 32),
     headline: String(s.headline || project.name).slice(0, 80),
     caption: String(s.caption || "").slice(0, 180),
     narration: String(s.narration || s.caption || project.name).slice(0, 320),

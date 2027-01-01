@@ -257,7 +257,7 @@ export async function onboardProject(db, input) {
   // Seed Short Links, Account Health, Community Targets, Daily 20-Card Deck, Blog Calendar, GEO Prompts & Hero A/B Experiment
   createDefaultShortLinks(db, project.id, url);
   seedAccountHealth(db, project);
-  seedCommunityTargets(db, project.id, foundation.keywords);
+  seedCommunityTargets(db, project.id, foundation.keywords, project);
   generateDailyDeck(db, project, 20);
   seedBlogCalendar(db, project, foundation.keywords);
   seedGeoPrompts(db, project);

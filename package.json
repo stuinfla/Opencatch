@@ -1,6 +1,6 @@
 {
   "name": "opencatch",
-  "version": "3.3.1",
+  "version": "3.3.2",
   "description": "Free, self-hosted, self-learning multi-project Growth OS powered by RuVector RVF, SONA Bandit A/B, Stripe revenue attribution, GEO Radar, B2B Triggers, Competitor Radar & Narrated Video Studio.",
   "type": "module",
   "main": "src/server.mjs",
