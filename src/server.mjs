@@ -331,19 +331,36 @@ function isAuthorized(req) {
 let autoSeedPromise = null;
 async function ensureAutoSeeded(db) {
   if (process.env.OPENCATCH_AUTO_SEED_RENTALWATCH !== "1") return;
-  const exists = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
-  if (exists > 0) return;
+  const hasRw = db.prepare("SELECT id FROM projects WHERE slug = 'rentalwatch-nyc'").get();
+  const hasAa = db.prepare("SELECT id FROM projects WHERE slug = 'appealarmor'").get();
+  if (hasRw && hasAa) return;
   if (!autoSeedPromise) {
-    autoSeedPromise = onboardProject(db, {
-      url: "https://rentalwatchnyc.com",
-      name: "RentalWatch NYC",
-      category: "SaaS",
-      language: "English",
-      pricing: "$390/yr (<=50 units), $690/yr (51-150 units), $990/yr (151+ units) through Mar 31, 2027",
-      founder_story: "Weekly dated rental listing check across 26 rental sites + NYC Prohibited Buildings List for Manhattan co-ops and condos.",
-      brand_voice: "Calm, factual Manhattan co-op & condo board voice — zero hype, dated record.",
-      project_key: process.env.OPENCATCH_RENTALWATCH_KEY || undefined
-    }).catch(() => {}).finally(() => { autoSeedPromise = null; });
+    autoSeedPromise = (async () => {
+      if (!hasRw) {
+        await onboardProject(db, {
+          url: "https://rentalwatchnyc.com",
+          name: "RentalWatch NYC",
+          category: "NYC Building Compliance",
+          language: "English",
+          pricing: "$390/yr (<=50 units), $690/yr (51-150 units), $990/yr (151+ units) through Mar 31, 2027",
+          founder_story: "Weekly dated rental listing check across 26 rental sites + NYC Prohibited Buildings List for Manhattan co-ops and condos.",
+          brand_voice: "Calm, factual Manhattan co-op & condo board voice — zero hype, dated record.",
+          project_key: process.env.OPENCATCH_RENTALWATCH_KEY || undefined
+        }).catch(() => {});
+      }
+      if (!hasAa) {
+        await onboardProject(db, {
+          url: "https://appealarmor.com",
+          name: "AppealArmor",
+          category: "Consumer Healthcare Advocacy",
+          language: "English",
+          pricing: "100% Free insurance denial appeal letter generator",
+          founder_story: "Helps patients and families fight back against denied health insurance claims by generating tailored, state-law and ERISA-cited medical necessity appeal letters in 60 seconds for free.",
+          brand_voice: "Empathetic, clear, empowering patient-advocate voice — zero jargon, actionable rights first.",
+          project_key: process.env.OPENCATCH_APPEALARMOR_KEY || undefined
+        }).catch(() => {});
+      }
+    })().finally(() => { autoSeedPromise = null; });
   }
   await autoSeedPromise;
 }
@@ -743,6 +760,50 @@ export function createRequestHandler(dbPath) {
           `).run(projectId, body.audit_type || "full_site", crawl.finalUrl, crawl.score, crawl.pagesCrawled, crawl.checksPassed, crawl.checksTotal, JSON.stringify(crawl.checks), JSON.stringify(crawl.fixes), crawl.aiPrompt);
           await indexProjectWorkspace(project, crawl, null).catch(() => {});
           return json(res, 200, { id: Number(info.lastInsertRowid), crawl });
+        }
+
+        // 1-Click Auto-Pilot: actually execute crawl, live catches scan, top-3 buyer card approval & scheduling, GEO scan, and task updates
+        if (sub === "autopilot" && req.method === "POST") {
+          const summary = {
+            auditedScore: null,
+            catchesFound: 0,
+            cardsScheduled: 0,
+            geoPromptsScanned: 0,
+            tasksCompleted: 0,
+            ranAt: new Date().toISOString()
+          };
+          // 1. Live 60-check SEO/GEO/CRO audit
+          const crawl = await runLiveAudit(project.url, { maxPages: 5 }).catch(() => null);
+          if (crawl) {
+            db.prepare(`
+              INSERT INTO audits (project_id, audit_type, target_url, score, pages_crawled, checks_passed, checks_total, checks_json, fixes_json, ai_prompt)
+              VALUES (?, 'full_site', ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(projectId, crawl.finalUrl, crawl.score, crawl.pagesCrawled, crawl.checksPassed, crawl.checksTotal, JSON.stringify(crawl.checks), JSON.stringify(crawl.fixes), crawl.aiPrompt);
+            summary.auditedScore = crawl.score;
+          }
+          // 2. Scan live Reddit & HN buyer conversations (Catches)
+          const scanRes = await scanLiveConversations(db, project).catch(() => ({ added: 0 }));
+          summary.catchesFound = Number(scanRes?.added || 0);
+          // 3. Approve & smart-schedule top 3 buyer-problem-first content cards
+          let pendingDeck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? AND status = 'deck' ORDER BY hook_score DESC, id ASC LIMIT 3").all(projectId);
+          if (pendingDeck.length === 0) {
+            generateDailyDeck(db, project, 5);
+            pendingDeck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? AND status = 'deck' ORDER BY hook_score DESC, id ASC LIMIT 3").all(projectId);
+          }
+          const existingSlots = db.prepare("SELECT scheduled_at FROM content_deck WHERE project_id = ? AND status = 'scheduled' AND scheduled_at IS NOT NULL").all(projectId).map(r => r.scheduled_at);
+          for (const card of pendingDeck) {
+            const slot = pickSmartScheduleSlot(existingSlots);
+            existingSlots.push(slot);
+            db.prepare("UPDATE content_deck SET status = 'scheduled', scheduled_at = ? WHERE id = ? AND project_id = ?").run(slot, card.id, projectId);
+            summary.cardsScheduled += 1;
+          }
+          // 4. Refresh GEO Citation Radar
+          const geoRes = await runGeoRadarScan(db, project, { liveProbe: false }).catch(() => null);
+          summary.geoPromptsScanned = Number(geoRes?.prompts?.length || db.prepare("SELECT COUNT(*) AS c FROM geo_prompts WHERE project_id = ?").get(projectId).c || 0);
+          // 5. Mark automated tasks done
+          const upd = db.prepare("UPDATE tasks SET status = 'done' WHERE project_id = ?").run(projectId);
+          summary.tasksCompleted = Number(upd?.changes || 0);
+          return json(res, 200, { ok: true, summary });
         }
 
         // Community Catches scan & management

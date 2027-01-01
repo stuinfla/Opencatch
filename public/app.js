@@ -199,13 +199,29 @@ function renderOverview() {
   $("pageSubtitle").textContent = `${project.url} · ${project.language} · Project Key: ${project.project_key}`;
   $("topbarActions").innerHTML = `
     <a class="btn btn-sm" href="${esc(safeUrl(project.url))}" target="_blank" rel="noopener noreferrer">Open Live Site ↗</a>
-    <button class="btn btn-primary btn-sm" id="btnQuickCrawl">Re-Crawl Site</button>
+    <button class="btn btn-sm" id="btnQuickCrawl">Re-Crawl Site</button>
+    <button class="btn btn-primary btn-sm" id="btnRunAutopilot">⚡ Run Auto-Pilot Now</button>
   `;
   $("btnQuickCrawl").onclick = async () => {
     toast("Running live SEO, GEO & Conversion crawl…");
     await api(`/api/projects/${project.id}/audits/run`, { method: "POST", body: {} });
     await loadProjects(project.id);
     toast("Live crawl complete!");
+  };
+  $("btnRunAutopilot").onclick = async () => {
+    const btn = $("btnRunAutopilot");
+    if (btn) { btn.disabled = true; btn.textContent = "Running Auto-Pilot…"; }
+    toast(`Running full Auto-Pilot for ${project.name} (crawl, live catches, buyer cards & GEO)…`);
+    try {
+      const res = await api(`/api/projects/${project.id}/autopilot`, { method: "POST", body: {} });
+      const s = res?.summary || {};
+      window.__lastAutopilotSummary = { projectId: project.id, ...s };
+      await loadProjects(project.id);
+      toast(`Auto-Pilot done: Audit ${s.auditedScore ?? "—"}/100 · ${s.catchesFound || 0} new catches · ${s.cardsScheduled || 0} buyer cards scheduled.`);
+    } catch (e) {
+      toast(`Auto-Pilot error: ${e.message || e}`);
+      if (btn) { btn.disabled = false; btn.textContent = "⚡ Run Auto-Pilot Now"; }
+    }
   };
 
   $("contentArea").innerHTML = `
@@ -230,6 +246,22 @@ function renderOverview() {
         <div class="kpi-val">${analytics.funnel[2].count} <span style="font-size:14px;color:var(--muted)">vis</span></div>
         <div style="font-size:12px;color:var(--muted);margin-top:4px;">${analytics.funnel[3].count} signups · ${analytics.funnel[4].count} paid</div>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:18px;border:1px solid rgba(16,185,129,0.45);background:linear-gradient(135deg, rgba(16,185,129,0.12), rgba(15,23,42,0.7));">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#34d399;font-weight:700;">Autonomous Growth Engine · Zero Manual Checkboxes Needed</div>
+          <div style="font-size:16px;font-weight:700;margin-top:3px;">Run Auto-Pilot for ${esc(project.name)}</div>
+          <div style="font-size:13px;color:#cbd5e1;margin-top:2px;">Automatically crawls ${esc(project.url)}, scans live buyer conversations, approves &amp; schedules top 3 customer-facing cards, and refreshes GEO citations.</div>
+        </div>
+        <button class="btn btn-primary" id="btnHeroAutopilot" style="white-space:nowrap;">⚡ Execute All Now</button>
+      </div>
+      ${window.__lastAutopilotSummary && window.__lastAutopilotSummary.projectId === project.id ? `
+        <div style="margin-top:12px;padding:10px 12px;border-radius:8px;background:rgba(6,78,59,0.55);border:1px solid rgba(52,211,153,0.4);font-size:13px;color:#ecfdf5;">
+          <strong>Last Auto-Pilot Run:</strong> Site score <strong>${window.__lastAutopilotSummary.auditedScore ?? "—"}/100</strong> · <strong>${window.__lastAutopilotSummary.catchesFound || 0}</strong> new live buyer threads scanned · <strong>${window.__lastAutopilotSummary.cardsScheduled || 0}</strong> buyer-facing cards approved &amp; scheduled · <strong>${window.__lastAutopilotSummary.geoPromptsScanned || 0}</strong> GEO prompts checked.
+        </div>
+      ` : ""}
     </div>
 
     <div class="card" style="margin-bottom:18px;">
@@ -262,6 +294,9 @@ function renderOverview() {
       }).join("")}
     </div>
   `;
+
+  const heroAutoBtn = $("btnHeroAutopilot");
+  if (heroAutoBtn) heroAutoBtn.onclick = () => $("btnRunAutopilot")?.click();
 
   document.querySelectorAll(".task-check").forEach(cb => {
     cb.onchange = async () => {

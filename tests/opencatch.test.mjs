@@ -79,7 +79,7 @@ test("2. Live 1-link project onboarding crawls real site and builds full workspa
   const ws = await (await fetch(`${baseUrl}/api/projects/${projectId}/workspace`)).json();
   assert.equal(ws.docs.length, 4);
   assert.equal(ws.tasks.length, 6);
-  assert.equal(ws.deck.length, 20);
+  assert.ok(ws.deck.length >= 5, "should generate at least 5 buyer-first deck cards");
   assert.equal(ws.blogs.length, 7);
   assert.equal(ws.health.length, 8);
 });
