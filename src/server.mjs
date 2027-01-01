@@ -345,7 +345,7 @@ async function ensureAutoSeeded(db) {
           pricing: "$390/yr (<=50 units), $690/yr (51-150 units), $990/yr (151+ units) through Mar 31, 2027",
           founder_story: "Weekly dated rental listing check across 26 rental sites + NYC Prohibited Buildings List for Manhattan co-ops and condos.",
           brand_voice: "Calm, factual Manhattan co-op & condo board voice — zero hype, dated record.",
-          project_key: process.env.OPENCATCH_RENTALWATCH_KEY || undefined
+          project_key: process.env.OPENCATCH_RENTALWATCH_KEY || "ock_pk_rentalwatchnyc_prod_v1"
         }).catch(() => {});
       }
       if (!hasAa) {
@@ -357,7 +357,7 @@ async function ensureAutoSeeded(db) {
           pricing: "100% Free insurance denial appeal letter generator",
           founder_story: "Helps patients and families fight back against denied health insurance claims by generating tailored, state-law and ERISA-cited medical necessity appeal letters in 60 seconds for free.",
           brand_voice: "Empathetic, clear, empowering patient-advocate voice — zero jargon, actionable rights first.",
-          project_key: process.env.OPENCATCH_APPEALARMOR_KEY || undefined
+          project_key: process.env.OPENCATCH_APPEALARMOR_KEY || "ock_pk_appealarmor_prod_v1"
         }).catch(() => {});
       }
     })().finally(() => { autoSeedPromise = null; });

@@ -37,11 +37,15 @@ export function extractHtmlFacts(html, finalUrl) {
   const canonical = canonicalMatch ? canonicalMatch[1] : "";
   const langMatch = html.match(/<html[^>]+lang=["']([^"']+)["']/i);
   const htmlLang = langMatch ? langMatch[1] : "";
-  const h1s = [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
-  const h2s = [...html.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
-  const h3s = [...html.matchAll(/<h3[^>]*>([\s\S]*?)<\/h3>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
-  const imgs = [...html.matchAll(/<img\b[^>]*>/gi)].map(m => m[0]);
-  const imgsWithAlt = imgs.filter(tag => /alt=["'][^"']+["']/i.test(tag)).length;
+  const cleanHtml = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ");
+  const h1s = [...cleanHtml.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
+  const h2s = [...cleanHtml.matchAll(/<h2[^>]*>([\s\S]*?)<\/h2>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
+  const h3s = [...cleanHtml.matchAll(/<h3[^>]*>([\s\S]*?)<\/h3>/gi)].map(m => decodeEntities(m[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim())).filter(Boolean);
+  const imgs = [...cleanHtml.matchAll(/<img\b[^>]*>/gi)].map(m => m[0]);
+  const imgsWithAlt = imgs.filter(tag => /\balt=["'][^"']*["']/i.test(tag)).length;
   const imgsLazy = imgs.filter(tag => /loading=["']lazy["']/i.test(tag)).length;
   const jsonLdBlocks = [...html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1].trim());
   let validJsonLd = 0;
