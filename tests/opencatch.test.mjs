@@ -394,3 +394,46 @@ test("9. v3.1 Bedrock Security: CSRF block, B2B status allowlist, JPY zero-decim
   assert.ok(!cleaned.includes("212-555-0199"));
   assert.ok(!cleaned.includes("token=secret"));
 });
+
+test("10. v3.4.0 Mandatory 95+ Viral Quality Gate blocks weak cards (422) and unlocks after auto-upgrade", async () => {
+  // Create a deliberately weak AI-slop card
+  const weakRes = await fetch(`${baseUrl}/api/projects/${projectId}/deck/custom`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: "Weak card",
+      hook: "Excited to announce our seamless tool #indiehackers",
+      caption: "Check out our thing.",
+      hashtags: "#indiehackers #buildinpublic",
+      slides: [{ idx: 1, headline: "Check out our thing", subtext: "Nice" }]
+    })
+  });
+  assert.equal(weakRes.status, 201);
+  const { id: weakId } = await weakRes.json();
+
+  // Attempt to release/schedule MUST be blocked with HTTP 422
+  const blocked = await fetch(`${baseUrl}/api/projects/${projectId}/deck/${weakId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "scheduled" })
+  });
+  assert.equal(blocked.status, 422);
+  const blockedData = await blocked.json();
+  assert.equal(blockedData.viral_gate.passed, false);
+  assert.ok(blockedData.viral_gate.minScore < 95);
+
+  // Auto-upgrade to 95+ across all 6 parameters
+  const upRes = await fetch(`${baseUrl}/api/projects/${projectId}/deck/${weakId}/upgrade`, { method: "POST" });
+  assert.equal(upRes.status, 200);
+  const upData = await upRes.json();
+  assert.equal(upData.viral_gate.passed, true);
+  assert.ok(upData.viral_gate.minScore >= 95);
+
+  // Now scheduling succeeds cleanly
+  const okSched = await fetch(`${baseUrl}/api/projects/${projectId}/deck/${weakId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status: "scheduled" })
+  });
+  assert.equal(okSched.status, 200);
+});

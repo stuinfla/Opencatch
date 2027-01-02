@@ -563,9 +563,28 @@ function renderVideos() {
           </div>
           <h3 style="margin:0 0 8px;">${esc(activeCard.hook)}</h3>
           <div style="margin-bottom:10px;color:var(--muted);white-space:pre-wrap;">${esc(activeCard.caption)}</div>
-          <div style="color:var(--sky);font-size:12px;margin-bottom:16px;">${esc(activeCard.hashtags)}</div>
+          <div style="color:var(--sky);font-size:12px;margin-bottom:14px;">${esc(activeCard.hashtags)}</div>
+          ${activeCard.viral_gate ? `
+            <div style="margin-bottom:14px;padding:12px;border-radius:10px;border:1px solid ${activeCard.viral_gate.passed ? "rgba(16,185,129,0.45)" : "rgba(245,158,11,0.55)"};background:${activeCard.viral_gate.passed ? "rgba(16,185,129,0.08)" : "rgba(245,158,11,0.09)"};">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+                <strong style="font-size:12px;letter-spacing:.04em;text-transform:uppercase;color:${activeCard.viral_gate.passed ? "#34d399" : "#fbbf24"};">
+                  ${activeCard.viral_gate.passed ? `✓ 95+ Viral Quality Gate Passed (Min ${activeCard.viral_gate.minScore}/100 · Avg ${activeCard.viral_gate.overallScore}/100)` : `⛔ Release Blocked — Min ${activeCard.viral_gate.minScore}/100 (95+ Required on ALL 6 Parameters)`}
+                </strong>
+                ${!activeCard.viral_gate.passed ? `<button class="btn btn-sm btn-primary" id="btnUpgradeCard95">⚡ Auto-Upgrade to 95+</button>` : ""}
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;">
+                ${activeCard.viral_gate.parameters.map(p => `
+                  <div style="padding:6px 8px;border-radius:6px;background:rgba(15,23,42,0.7);border:1px solid ${p.passed ? "rgba(16,185,129,0.3)" : "rgba(245,158,11,0.5)"};font-size:11px;">
+                    <div style="color:var(--muted);">${esc(p.label)}</div>
+                    <div style="font-weight:700;color:${p.passed ? "#34d399" : "#fbbf24"};margin-top:2px;">${p.score}/100 ${p.passed ? "✓" : "⚠"}</div>
+                  </div>
+                `).join("")}
+              </div>
+              ${activeCard.viral_gate.gaps?.length ? `<div style="margin-top:8px;font-size:11px;color:#fcd34d;">Gaps: ${esc(activeCard.viral_gate.gaps.join(" · "))}</div>` : ""}
+            </div>
+          ` : ""}
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
-            <button class="btn btn-primary" id="btnApproveCard">✓ Approve &amp; Smart-Schedule</button>
+            <button class="btn btn-primary" id="btnApproveCard" ${activeCard.viral_gate && !activeCard.viral_gate.passed ? "disabled title='Upgrade to 95+ on all 6 parameters before releasing'" : ""}>✓ Approve &amp; Smart-Schedule</button>
             <button class="btn btn-sky" id="btnEditCard">Edit Slides</button>
             <button class="btn" id="btnRenderMp4">Render Real MP4 (FFmpeg)</button>
             <button class="btn btn-danger" id="btnArchiveCard">Archive</button>
@@ -609,6 +628,15 @@ function renderVideos() {
   if (activeCard) {
     $("btnPrevSlide").onclick = () => { state.deckSlideIdx = Math.max(0, slideIdx - 1); renderVideos(); };
     $("btnNextSlide").onclick = () => { state.deckSlideIdx = Math.min(slides.length - 1, slideIdx + 1); renderVideos(); };
+    if ($("btnUpgradeCard95")) {
+      $("btnUpgradeCard95").onclick = async () => {
+        try {
+          const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}/upgrade`, { method: "POST" });
+          await loadWorkspace();
+          toast(`Upgraded to 95+ Viral Gate (Min ${r.viral_gate?.minScore}/100)!`);
+        } catch (err) { toast(err.message); }
+      };
+    }
     $("btnApproveCard").onclick = async () => {
       try {
         const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}`, { method: "PATCH", body: { status: "scheduled" } });

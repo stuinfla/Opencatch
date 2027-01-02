@@ -38,6 +38,7 @@ import { scanB2bTriggers } from "./engines/b2bTriggers.mjs";
 import { addAndScanCompetitor, rescanAllCompetitors } from "./engines/competitorRadar.mjs";
 import { generateFixPrPlan } from "./engines/autoPr.mjs";
 import { buildMorningExecutiveBrief, validateSocialPublish } from "./engines/executiveBrief.mjs";
+import { scoreContentViralGate, upgradeCardTo95 } from "./engines/viralGate.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -613,7 +614,8 @@ export function createRequestHandler(dbPath) {
           const audits = db.prepare("SELECT * FROM audits WHERE project_id = ? ORDER BY id DESC LIMIT 5").all(projectId);
           const targets = db.prepare("SELECT * FROM community_targets WHERE project_id = ? ORDER BY id ASC").all(projectId);
           const catches = db.prepare("SELECT * FROM catches WHERE project_id = ? ORDER BY id DESC LIMIT 50").all(projectId);
-          const deck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const rawDeck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? ORDER BY id ASC").all(projectId);
+          const deck = rawDeck.map(c => ({ ...c, viral_gate: scoreContentViralGate(c, project) }));
           const media = db.prepare("SELECT * FROM media_library WHERE project_id = ? ORDER BY id DESC").all(projectId);
           const blogs = db.prepare("SELECT * FROM blog_posts WHERE project_id = ? ORDER BY scheduled_date ASC, id ASC").all(projectId);
           const health = db.prepare("SELECT * FROM account_health WHERE project_id = ? ORDER BY id ASC").all(projectId);
@@ -784,19 +786,32 @@ export function createRequestHandler(dbPath) {
           // 2. Scan live Reddit & HN buyer conversations (Catches)
           const scanRes = await scanLiveConversations(db, project).catch(() => ({ added: 0 }));
           summary.catchesFound = Number(scanRes?.added || 0);
-          // 3. Approve & smart-schedule top 3 buyer-problem-first content cards
+          // 3. Approve & smart-schedule top 3 buyer-problem-first content cards (enforcing 95+/100 Viral Quality Gate on ALL 6 parameters)
           let pendingDeck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? AND status = 'deck' ORDER BY hook_score DESC, id ASC LIMIT 3").all(projectId);
           if (pendingDeck.length === 0) {
             generateDailyDeck(db, project, 5);
             pendingDeck = db.prepare("SELECT * FROM content_deck WHERE project_id = ? AND status = 'deck' ORDER BY hook_score DESC, id ASC LIMIT 3").all(projectId);
           }
           const existingSlots = db.prepare("SELECT scheduled_at FROM content_deck WHERE project_id = ? AND status = 'scheduled' AND scheduled_at IS NOT NULL").all(projectId).map(r => r.scheduled_at);
+          let minViralScore = 100;
           for (const card of pendingDeck) {
+            let gate = scoreContentViralGate(card, project);
+            let cardToSchedule = card;
+            if (!gate.passed) {
+              const up = upgradeCardTo95(card, project);
+              cardToSchedule = up.upgraded;
+              gate = up.gate;
+              db.prepare("UPDATE content_deck SET hook = ?, title = ?, caption = ?, hashtags = ?, slides_json = ?, hook_score = ? WHERE id = ? AND project_id = ?")
+                .run(cardToSchedule.hook, cardToSchedule.title, cardToSchedule.caption, cardToSchedule.hashtags, cardToSchedule.slides_json, gate.overallScore, card.id, projectId);
+            }
+            if (!gate.passed) continue;
+            minViralScore = Math.min(minViralScore, gate.minScore);
             const slot = pickSmartScheduleSlot(existingSlots);
             existingSlots.push(slot);
             db.prepare("UPDATE content_deck SET status = 'scheduled', scheduled_at = ? WHERE id = ? AND project_id = ?").run(slot, card.id, projectId);
             summary.cardsScheduled += 1;
           }
+          summary.viralGateMinScore = summary.cardsScheduled > 0 ? minViralScore : null;
           // 4. Refresh GEO Citation Radar
           const geoRes = await runGeoRadarScan(db, project, { liveProbe: false }).catch(() => null);
           summary.geoPromptsScanned = Number(geoRes?.prompts?.length || db.prepare("SELECT COUNT(*) AS c FROM geo_prompts WHERE project_id = ?").get(projectId).c || 0);
@@ -853,12 +868,19 @@ export function createRequestHandler(dbPath) {
           `).run(projectId, body.format || "slideshow", body.title || "Custom Post", body.hook || "Custom Post", JSON.stringify(slides), body.caption || "", body.hashtags || "", JSON.stringify(body.platforms || ["tiktok","instagram","youtube","facebook"]));
           return json(res, 201, { id: Number(info.lastInsertRowid) });
         }
-        const deckM = sub.match(/^deck\/(\d+)(?:\/(render))?$/);
+        const deckM = sub.match(/^deck\/(\d+)(?:\/(render|upgrade))?$/);
         if (deckM) {
           const cardId = Number(deckM[1]);
           const action = deckM[2];
           const card = db.prepare("SELECT * FROM content_deck WHERE id = ? AND project_id = ?").get(cardId, projectId);
           if (!card) return json(res, 404, { error: "Card not found" });
+
+          if (action === "upgrade" && req.method === "POST") {
+            const { upgraded, gate } = upgradeCardTo95(card, project);
+            db.prepare("UPDATE content_deck SET hook = ?, title = ?, caption = ?, hashtags = ?, slides_json = ?, hook_score = ? WHERE id = ? AND project_id = ?")
+              .run(upgraded.hook, upgraded.title, upgraded.caption, upgraded.hashtags, upgraded.slides_json, gate.overallScore, cardId, projectId);
+            return json(res, 200, { ok: true, card: upgraded, viral_gate: gate });
+          }
 
           if (action === "render" && req.method === "POST") {
             const mp4Path = await renderSlideshowMp4(card, RENDERS_DIR);
@@ -869,12 +891,27 @@ export function createRequestHandler(dbPath) {
 
           if (req.method === "PATCH") {
             const body = await readBody(req);
+            const cleanSlides = Array.isArray(body.slides) ? body.slides.slice(0, 20) : null;
+            const candidate = {
+              ...card,
+              hook: body.hook ?? card.hook,
+              title: body.title ?? card.title,
+              caption: body.caption ?? card.caption,
+              hashtags: body.hashtags ?? card.hashtags,
+              slides_json: cleanSlides ? JSON.stringify(cleanSlides) : card.slides_json
+            };
+            const gate = scoreContentViralGate(candidate, project);
+            if (body.status === "scheduled" && !gate.passed) {
+              return json(res, 422, {
+                error: `Blocked by 95+ Viral Quality Gate (lowest score: ${gate.minScore}/100). Fix gaps or click Auto-Upgrade to 95+ before releasing.`,
+                viral_gate: gate
+              });
+            }
             let scheduledAt = Object.prototype.hasOwnProperty.call(body, "scheduled_at") ? body.scheduled_at : card.scheduled_at;
             if (body.status === "scheduled" && !scheduledAt) {
               const existing = db.prepare("SELECT scheduled_at FROM content_deck WHERE project_id = ? AND status = 'scheduled'").all(projectId).map(r => r.scheduled_at);
               scheduledAt = pickSmartScheduleSlot(existing);
             }
-            const cleanSlides = Array.isArray(body.slides) ? body.slides.slice(0, 20) : null;
             db.prepare(`
               UPDATE content_deck SET
                 hook = COALESCE(?, hook),
@@ -903,7 +940,7 @@ export function createRequestHandler(dbPath) {
                 summary: `${body.status === "scheduled" ? "Approved" : "Archived"} "${card.angle}" hook: ${card.hook}`
               });
             }
-            return json(res, 200, { ok: true, scheduled_at: scheduledAt });
+            return json(res, 200, { ok: true, scheduled_at: scheduledAt, viral_gate: gate });
           }
         }
 

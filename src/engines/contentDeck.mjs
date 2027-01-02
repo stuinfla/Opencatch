@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import { getSonaWeights } from "./rvfIntelligence.mjs";
+import { scoreContentViralGate, upgradeCardTo95 } from "./viralGate.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -242,17 +243,33 @@ export function generateDailyDeck(db, project, count = 5) {
   const slice = ranked.slice(0, Math.min(count, ranked.length));
   slice.forEach((tpl, idx) => {
     const slides = tpl.slides.map((s, i) => ({ idx: i + 1, ...s }));
-    const sonaBoost = sona.angles[tpl.angle]?.score ? Math.round((sona.angles[tpl.angle].score - 0.5) * 16) : 0;
-    const hookScore = Math.max(82, Math.min(99, 91 + ((idx * 3) % 7) + sonaBoost));
+    let candidate = {
+      format: tpl.format,
+      angle: tpl.angle,
+      title: `${tpl.angle}: ${tpl.hook.slice(0, 52)}`,
+      hook: tpl.hook,
+      slides,
+      slides_json: JSON.stringify(slides),
+      caption: tpl.caption,
+      hashtags: tpl.hashtags
+    };
+    let gate = scoreContentViralGate(candidate, project);
+    if (!gate.passed) {
+      const up = upgradeCardTo95(candidate, project);
+      candidate = up.upgraded;
+      gate = up.gate;
+    }
+    const sonaBoost = sona.angles[tpl.angle]?.score ? Math.round((sona.angles[tpl.angle].score - 0.5) * 6) : 0;
+    const hookScore = Math.max(gate.minScore, Math.min(99, gate.overallScore + sonaBoost));
     const info = insert.run(
       project.id,
-      tpl.format,
-      tpl.angle,
-      `${tpl.angle}: ${tpl.hook.slice(0, 52)}`,
-      tpl.hook,
-      JSON.stringify(slides),
-      tpl.caption,
-      tpl.hashtags,
+      candidate.format,
+      candidate.angle,
+      candidate.title,
+      candidate.hook,
+      candidate.slides_json,
+      candidate.caption,
+      candidate.hashtags,
       JSON.stringify(["linkedin", "tiktok", "instagram", "youtube"]),
       hookScore
     );
