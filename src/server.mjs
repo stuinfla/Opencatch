@@ -484,7 +484,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.8.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", grok: getGrokStatus(), engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.8.1", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", grok: getGrokStatus(), engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Sovereign Publish API ($0/mo clean-room Postiz/Blotato replacement — 7 direct platform APIs)

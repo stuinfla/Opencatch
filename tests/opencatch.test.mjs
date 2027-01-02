@@ -471,11 +471,20 @@ test("11. v3.7.0 Sovereign Publish API ($0/mo) lists 7 connectors, blocks rule v
   assert.ok(okData.contentHash);
 });
 
-test("12. v3.8.0 Grok 4.7 integration exposes /api/health telemetry & live/fallback deck grok-review", async () => {
+test("12. v3.8.1 Grok 4.7 integration + Third-Party Domain Hijack Guard (blocks HealthCare.gov hijack)", async () => {
   const health = await (await fetch(`${baseUrl}/api/health`)).json();
-  assert.equal(health.version, "3.8.0");
+  assert.equal(health.version, "3.8.1");
   assert.equal(health.grok.provider, "xai");
   assert.ok(health.grok.model.startsWith("grok-"));
+
+  // Third-party domain hijack guard MUST block any client card mentioning an external .gov/.com domain
+  const { scoreContentViralGate } = await import("../src/engines/viralGate.mjs");
+  const hijackGate = scoreContentViralGate(
+    { hook: "85M claims denied on HealthCare.gov in 2024", caption: "Appeal free in 60 seconds at appealarmor.com", hashtags: "#healthinsurance #appealarmor", slides: [{ headline: "A", subtext: "B" }, { headline: "C", subtext: "D" }, { headline: "E", subtext: "F" }] },
+    { name: "AppealArmor", url: "https://appealarmor.com" }
+  );
+  assert.equal(hijackGate.passed, false);
+  assert.ok(hijackGate.gaps.some(g => g.includes("Third-party domain hijack")));
 
   const ws = await (await fetch(`${baseUrl}/api/projects/${projectId}/workspace`)).json();
   const cardId = ws.deck[0].id;

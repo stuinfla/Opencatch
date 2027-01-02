@@ -78,12 +78,20 @@ export function scoreContentViralGate(card, project = {}) {
     hookGaps.push("Hook contains banned AI/indie-hacker cliché");
   }
 
-  // 2. Buyer Pain & Specificity (speaks directly to customer problem, zero self-promo)
+  // 2. Buyer Pain & Specificity (speaks directly to customer problem, zero self-promo, ZERO third-party domain hijack!)
   let painScore = 98;
   const painGaps = [];
   if (isClientProject && /\bopencatch\b/i.test(fullText)) {
     painScore -= 35;
     painGaps.push("Mentions OpenCatch inside client-facing copy — remove completely");
+  }
+  // Third-Party Domain Hijack Guard: never mention a third-party .gov/.com/.org/.io domain (e.g. HealthCare.gov)
+  // that LinkedIn/X/Facebook will auto-linkify into a competitor or government link preview card!
+  const mentionedDomains = [...new Set((fullText.match(/\b[a-z0-9-]+\.(?:com|gov|org|net|io|ai|co)\b/gi) || []).map(d => d.toLowerCase()))];
+  const thirdPartyDomains = mentionedDomains.filter(d => !projectHost || (d !== projectHost.toLowerCase() && !d.endsWith("." + projectHost.toLowerCase())));
+  if (thirdPartyDomains.length > 0 && isClientProject) {
+    painScore -= 40;
+    painGaps.push(`Third-party domain hijack risk (${thirdPartyDomains.join(", ")}) — LinkedIn/X will auto-generate a preview card for them instead of ${projectHost || "your site"}!`);
   }
   if (BANNED_PATTERNS.some(re => re.test(fullText))) {
     painScore -= 25;
