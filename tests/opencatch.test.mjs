@@ -473,7 +473,7 @@ test("11. v3.7.0 Sovereign Publish API ($0/mo) lists 7 connectors, blocks rule v
 
 test("12. v3.8.1 Grok 4.7 integration + Third-Party Domain Hijack Guard (blocks HealthCare.gov hijack)", async () => {
   const health = await (await fetch(`${baseUrl}/api/health`)).json();
-  assert.equal(health.version, "3.8.1");
+  assert.equal(health.version, "3.8.2");
   assert.equal(health.grok.provider, "xai");
   assert.ok(health.grok.model.startsWith("grok-"));
 

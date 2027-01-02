@@ -196,13 +196,14 @@ function renderActiveTab() {
 }
 
 function renderResultsDashboard() {
-  const { project, audits, deck, catches, b2bTriggers, analytics } = state.workspace;
+  const { project, audits, deck, catches, b2bTriggers, analytics, publishStatus } = state.workspace;
   const latest = audits[0];
   const visits = analytics?.funnel?.[2]?.count ?? 0;
   const signups = analytics?.funnel?.[3]?.count ?? 0;
   const paid = analytics?.funnel?.[4]?.count ?? 0;
   const convosJoined = catches.filter(c => c.status === "posted").length;
   const convosQueued = catches.filter(c => c.status === "pending").length;
+  const publishedPosts = (publishStatus?.recent || []).filter(p => p.status === "published" && (!p.project_id || Number(p.project_id) === Number(project.id)));
   const emailsSent = (b2bTriggers || []).filter(t => ["contacted", "sent", "replied", "won"].includes(t.status)).length;
   const emailsQueued = (b2bTriggers || []).filter(t => t.status === "new").length;
   const postsScheduled = deck.filter(c => c.status === "scheduled").length;
@@ -236,9 +237,9 @@ function renderResultsDashboard() {
         <div style="font-size:12px;color:var(--muted);margin-top:4px;">${convosQueued} vetted threads queued (helpful-first)</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Emails &amp; Outreach Sent</div>
-        <div class="kpi-val">${emailsSent}</div>
-        <div style="font-size:12px;color:var(--muted);margin-top:4px;">${emailsQueued} drafted · ${postsScheduled} 95+ posts scheduled</div>
+        <div class="kpi-label">Live Posts &amp; Outreach Sent</div>
+        <div class="kpi-val">${publishedPosts.length + emailsSent}</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px;">${publishedPosts.length} live posts · ${emailsSent} emails · ${postsScheduled} scheduled</div>
       </div>
       <div class="card">
         <div class="kpi-label">Site Readiness &amp; Quality Gate</div>
@@ -289,6 +290,25 @@ function renderResultsDashboard() {
           <li><strong>Human approval &amp; zero-duplicate ledger:</strong> Nothing is sent externally without explicit approval and anti-duplicate verification.</li>
         </ul>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title"><span>Where This Project Is Live (Published Posts &amp; Links)</span><span class="pill pill-green">${publishedPosts.length} live</span></div>
+      ${publishedPosts.length ? `
+        <table style="width:100%;border-collapse:collapse;font-size:13px;">
+          <thead><tr style="text-align:left;color:var(--muted);border-bottom:1px solid var(--border);"><th style="padding:6px 4px;">Platform</th><th style="padding:6px 4px;">Summary</th><th style="padding:6px 4px;">Published</th><th style="padding:6px 4px;">Live Post</th></tr></thead>
+          <tbody>
+            ${publishedPosts.map(p => `
+              <tr style="border-bottom:1px solid var(--border);">
+                <td style="padding:8px 4px;font-weight:700;text-transform:uppercase;">${esc(p.platform)}</td>
+                <td style="padding:8px 4px;color:#cbd5e1;">${esc(p.payload_summary || p.campaign)}</td>
+                <td style="padding:8px 4px;color:var(--muted);white-space:nowrap;">${esc(String(p.created_at || "").slice(0, 16))}</td>
+                <td style="padding:8px 4px;white-space:nowrap;">${p.live_url ? `<a class="btn btn-sm btn-sky" href="${esc(safeUrl(p.live_url))}" target="_blank" rel="noopener noreferrer">Open Post ↗</a>` : "—"}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      ` : `<div style="color:var(--muted);font-size:13px;">No published posts logged for ${esc(project.name)} yet.</div>`}
     </div>
 
     <div class="card">

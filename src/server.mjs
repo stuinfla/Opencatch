@@ -484,7 +484,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.8.1", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", grok: getGrokStatus(), engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.8.2", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", grok: getGrokStatus(), engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Sovereign Publish API ($0/mo clean-room Postiz/Blotato replacement — 7 direct platform APIs)
@@ -498,6 +498,24 @@ export function createRequestHandler(dbPath) {
         const result = await dispatchSovereignPublish(db, body);
         if (result.ok && !result.dryRun) await persistToBlob(db);
         return json(res, result.statusCode || (result.ok ? 200 : 400), result);
+      }
+      if (pathname === "/api/publish/record" && req.method === "POST") {
+        if (!isAuthorized(req)) return json(res, 401, { error: "Authentication required" });
+        const body = await readBody(req);
+        const platform = String(body.platform || "").trim().toLowerCase();
+        const campaign = String(body.campaign || "default").trim();
+        const liveUrl = String(body.liveUrl || body.url || "").trim();
+        const projectIdNum = Number(body.projectId || 0);
+        const summary = String(body.summary || body.payloadSummary || "").slice(0, 220);
+        if (!platform || !liveUrl) return json(res, 400, { error: "platform and liveUrl are required" });
+        const hash = crypto.createHash("sha256").update(`${campaign}:${platform}:${liveUrl}`).digest("hex").slice(0, 16);
+        const exists = db.prepare("SELECT id FROM publish_log WHERE content_hash = ?").get(hash);
+        if (!exists) {
+          db.prepare("INSERT INTO publish_log (project_id, campaign, platform, content_hash, status, live_url, comment_live, payload_summary) VALUES (?, ?, ?, ?, 'published', ?, ?, ?)")
+            .run(projectIdNum, campaign, platform, hash, liveUrl, body.commentLive ? 1 : 0, summary);
+          await persistToBlob(db);
+        }
+        return json(res, 200, { ok: true, recorded: { projectId: projectIdNum, campaign, platform, liveUrl, hash } });
       }
 
       // Portfolio 60-Second Morning Executive Brief
