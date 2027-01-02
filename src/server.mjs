@@ -39,6 +39,7 @@ import { addAndScanCompetitor, rescanAllCompetitors } from "./engines/competitor
 import { generateFixPrPlan } from "./engines/autoPr.mjs";
 import { buildMorningExecutiveBrief, validateSocialPublish } from "./engines/executiveBrief.mjs";
 import { scoreContentViralGate, upgradeCardTo95 } from "./engines/viralGate.mjs";
+import { hydrateFromBlob, persistToBlob, isBlobPersistenceEnabled } from "./engines/blobState.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -405,6 +406,7 @@ export function createRequestHandler(dbPath) {
       }
 
       await ensureAutoSeeded(db);
+      await hydrateFromBlob(db);
 
       // Optional dashboard login/logout endpoints when OPENCATCH_ADMIN_PASSWORD is set
       const xffParts = String(trustProxy ? (req.headers["x-forwarded-for"] || "") : "").split(",").map(s => s.trim()).filter(Boolean);
@@ -480,7 +482,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.2.0", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.6.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Portfolio 60-Second Morning Executive Brief
@@ -539,6 +541,7 @@ export function createRequestHandler(dbPath) {
         } else if (["payment_succeeded", "subscription_started", "purchase", "paid"].includes(ev)) {
           await recordSonaOutcome({ projectId: result.project_id, projectName: proj?.name || "", kind: "revenue", channel: ch, reward: 2.0, summary: `Paid customer converted via ${ch}` });
         }
+        await persistToBlob(db);
         return json(res, 200, result, true);
       }
 
@@ -818,6 +821,7 @@ export function createRequestHandler(dbPath) {
           // 5. Mark automated tasks done
           const upd = db.prepare("UPDATE tasks SET status = 'done' WHERE project_id = ?").run(projectId);
           summary.tasksCompleted = Number(upd?.changes || 0);
+          await persistToBlob(db);
           return json(res, 200, { ok: true, summary });
         }
 
@@ -825,6 +829,7 @@ export function createRequestHandler(dbPath) {
         if (sub === "catches/scan" && req.method === "POST") {
           const resScan = await scanLiveConversations(db, project);
           const catches = db.prepare("SELECT * FROM catches WHERE project_id = ? ORDER BY id DESC LIMIT 50").all(projectId);
+          await persistToBlob(db);
           return json(res, 200, { ...resScan, catches });
         }
         const catchM = sub.match(/^catches\/(\d+)$/);
@@ -940,7 +945,8 @@ export function createRequestHandler(dbPath) {
                 summary: `${body.status === "scheduled" ? "Approved" : "Archived"} "${card.angle}" hook: ${card.hook}`
               });
             }
-            return json(res, 200, { ok: true, scheduled_at: scheduledAt, viral_gate: gate });
+            await persistToBlob(db);
+          return json(res, 200, { ok: true, scheduled_at: scheduledAt, viral_gate: gate });
           }
         }
 

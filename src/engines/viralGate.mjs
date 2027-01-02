@@ -6,6 +6,30 @@
  * unless EVERY SINGLE parameter scores >= 95/100.
  */
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __vgDir = path.dirname(fileURLToPath(import.meta.url));
+let LINKEDIN_SLOP = { words: [], phrases: [], invisible: [] };
+try {
+  const raw = fs.readFileSync(path.join(__vgDir, "../data/linkedin-slop.json"), "utf8");
+  const parsed = JSON.parse(raw);
+  LINKEDIN_SLOP = {
+    words: Array.isArray(parsed.words) ? parsed.words : [],
+    phrases: Array.isArray(parsed.phrases) ? parsed.phrases : [],
+    invisible: Array.isArray(parsed.invisible) ? parsed.invisible : []
+  };
+} catch {}
+
+const SLOP_ENTRIES = [...LINKEDIN_SLOP.phrases, ...LINKEDIN_SLOP.words]
+  .filter(e => e && typeof e.find === "string" && e.find.length >= 4)
+  .map(e => ({
+    find: e.find,
+    replace: typeof e.replace === "string" ? e.replace : "",
+    re: new RegExp(`\\b${e.find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "gi")
+  }));
+
 const BANNED_PATTERNS = [
   /#indiehackers\b/i,
   /#buildinpublic\b/i,
@@ -64,6 +88,15 @@ export function scoreContentViralGate(card, project = {}) {
   if (BANNED_PATTERNS.some(re => re.test(fullText))) {
     painScore -= 25;
     painGaps.push("Contains banned indie-hacker / AI-slop phrasing");
+  }
+  const slopHits = SLOP_ENTRIES.filter(e => e.re.test(fullText)).map(e => e.find);
+  if (slopHits.length > 0) {
+    painScore -= Math.min(20, slopHits.length * 6);
+    painGaps.push(`LinkedIn slop detector flagged: ${slopHits.slice(0, 3).join(", ")}`);
+  }
+  if (/[\u200B-\u200D\u2060\uFEFF\u00AD]/.test(fullText)) {
+    painScore -= 10;
+    painGaps.push("Contains invisible Unicode characters");
   }
   if (!/(claim|denial|denied|appeal|insurer|erisa|medical|mri|patient|co-op|condo|airbnb|short-term|local law 18|board|fine|unit|building|vrbo|cost|hours|risk|deadline|revenue|compliance)/i.test(fullText)) {
     painScore -= 14;
@@ -148,15 +181,20 @@ export function upgradeCardTo95(card, project = {}) {
     subtext: String(s.subtext || "").replace(/`/g, "")
   }));
 
-  // Strip ALL banned clichés & OpenCatch self-mention on client projects
-  const scrub = (txt) => String(txt || "")
-    .replace(/\bopencatch\b/gi, project.name || "our tool")
-    .replace(/#indiehackers\b|#buildinpublic\b/gi, "")
-    .replace(/\b(excited to announce|thrilled to share|i wasted \d+ months|delve into|unlock the power|revolutioniz(?:e|ing))\b/gi, "")
-    .replace(/\bgame[- ]changer\b/gi, "measurable advantage")
-    .replace(/\bseamless(ly)?\b/gi, "cleanly")
-    .replace(/\s+/g, " ")
-    .trim();
+  // Strip ALL banned clichés, LinkedIn slop lexicon (113 entries), invisible Unicode & OpenCatch self-mention
+  const scrub = (txt) => {
+    let out = String(txt || "")
+      .replace(/[\u200B-\u200D\u2060\uFEFF\u00AD]/g, "")
+      .replace(/\bopencatch\b/gi, project.name || "our tool")
+      .replace(/#indiehackers\b|#buildinpublic\b/gi, "")
+      .replace(/\b(excited to announce|thrilled to share|i wasted \d+ months|delve into|unlock the power|revolutioniz(?:e|ing))\b/gi, "")
+      .replace(/\bgame[- ]changer\b/gi, "measurable advantage")
+      .replace(/\bseamless(ly)?\b/gi, "cleanly");
+    for (const entry of SLOP_ENTRIES) {
+      out = out.replace(entry.re, entry.replace);
+    }
+    return out.replace(/\s+/g, " ").trim();
+  };
 
   hook = scrub(hook);
   caption = scrub(caption);
