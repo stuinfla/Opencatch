@@ -501,6 +501,7 @@ export function createRequestHandler(dbPath) {
       }
       if (pathname === "/api/publish/record" && req.method === "POST") {
         if (!isAuthorized(req)) return json(res, 401, { error: "Authentication required" });
+        getPublishStatus(db);
         const body = await readBody(req);
         const platform = String(body.platform || "").trim().toLowerCase();
         const campaign = String(body.campaign || "default").trim();
