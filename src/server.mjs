@@ -39,6 +39,7 @@ import { addAndScanCompetitor, rescanAllCompetitors } from "./engines/competitor
 import { generateFixPrPlan } from "./engines/autoPr.mjs";
 import { buildMorningExecutiveBrief, validateSocialPublish } from "./engines/executiveBrief.mjs";
 import { scoreContentViralGate, upgradeCardTo95 } from "./engines/viralGate.mjs";
+import { getGrokStatus, runGrokViralCritique } from "./engines/grokClient.mjs";
 import { hydrateFromBlob, persistToBlob, isBlobPersistenceEnabled } from "./engines/blobState.mjs";
 import { getPublishStatus, dispatchSovereignPublish } from "./engines/publishBridge.mjs";
 
@@ -483,7 +484,7 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.7.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.8.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", grok: getGrokStatus(), engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
       }
 
       // Sovereign Publish API ($0/mo clean-room Postiz/Blotato replacement — 7 direct platform APIs)
@@ -888,12 +889,17 @@ export function createRequestHandler(dbPath) {
           `).run(projectId, body.format || "slideshow", body.title || "Custom Post", body.hook || "Custom Post", JSON.stringify(slides), body.caption || "", body.hashtags || "", JSON.stringify(body.platforms || ["tiktok","instagram","youtube","facebook"]));
           return json(res, 201, { id: Number(info.lastInsertRowid) });
         }
-        const deckM = sub.match(/^deck\/(\d+)(?:\/(render|upgrade))?$/);
+        const deckM = sub.match(/^deck\/(\d+)(?:\/(render|upgrade|grok-review))?$/);
         if (deckM) {
           const cardId = Number(deckM[1]);
           const action = deckM[2];
           const card = db.prepare("SELECT * FROM content_deck WHERE id = ? AND project_id = ?").get(cardId, projectId);
           if (!card) return json(res, 404, { error: "Card not found" });
+
+          if (action === "grok-review" && req.method === "POST") {
+            const review = await runGrokViralCritique(card, project);
+            return json(res, 200, { ok: true, review });
+          }
 
           if (action === "upgrade" && req.method === "POST") {
             const { upgraded, gate } = upgradeCardTo95(card, project);

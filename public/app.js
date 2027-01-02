@@ -796,9 +796,11 @@ function renderVideos() {
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
             <button class="btn btn-primary" id="btnApproveCard" ${activeCard.viral_gate && !activeCard.viral_gate.passed ? "disabled title='Upgrade to 95+ on all 6 parameters before releasing'" : ""}>✓ Approve &amp; Smart-Schedule</button>
             <button class="btn btn-sky" id="btnEditCard">Edit Slides</button>
+            <button class="btn" id="btnGrokReview">⚡ Grok 4.7 Critique</button>
             <button class="btn" id="btnRenderMp4">Render Real MP4 (FFmpeg)</button>
             <button class="btn btn-danger" id="btnArchiveCard">Archive</button>
           </div>
+          <div id="grokCritiqueBox" style="display:none;margin-bottom:12px;padding:12px;border-radius:10px;border:1px solid rgba(56,189,248,0.45);background:rgba(15,23,42,0.85);font-size:13px;white-space:pre-wrap;color:#e2e8f0;"></div>
           ${activeCard.rendered_mp4 ? `<div style="margin-top:10px;"><a class="btn btn-sm btn-sky" href="${esc(BASE + activeCard.rendered_mp4)}" target="_blank" rel="noopener noreferrer">▶ Download / Play Rendered 1080x1920 MP4 ↗</a></div>` : ""}
           ${latestFounder ? `<div style="margin-top:12px;padding:12px;border:1px solid var(--border);border-radius:8px;background:var(--bg);"><div style="font-size:12px;margin-bottom:6px;"><strong>Latest Narrated Founder Video (${esc(latestFounder.voice_engine_used)} · ${esc(latestFounder.capture_mode)}${latestWhisper?.ran ? ` · Whisper QA ${latestWhisper.word_accuracy_pct}%` : ""}):</strong> <a href="${esc(BASE + latestFounder.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);">Download MP4 ↗</a></div>${latestFounder.voice_warning ? `<div style="font-size:11px;color:#fbbf24;margin-bottom:4px;">${esc(latestFounder.voice_warning)}</div>` : ""}<video controls src="${esc(BASE + latestFounder.url)}" style="width:220px;border-radius:10px;border:1px solid var(--border);"></video></div>` : ""}
         ` : `<div class="empty-state">No cards left in deck. Click "+ Generate 20 Fresh Cards".</div>`}
@@ -864,6 +866,19 @@ function renderVideos() {
       } catch (err) { toast(err.message); }
     };
     $("btnEditCard").onclick = () => openSlideEditor(activeCard);
+    if ($("btnGrokReview")) {
+      $("btnGrokReview").onclick = async () => {
+        const box = $("grokCritiqueBox");
+        if (box) { box.style.display = "block"; box.textContent = "Running live Grok 4.7 viral critique…"; }
+        try {
+          const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}/grok-review`, { method: "POST" });
+          const rev = r.review || {};
+          if (box) box.innerHTML = `<strong style="color:#38bdf8;">⚡ xAI Grok (${esc(rev.model || "grok-4.7")}) ${rev.live ? "Live Critique" : "Fallback"}:</strong>\n${esc(rev.critique || "")}`;
+        } catch (err) {
+          if (box) box.textContent = "Grok error: " + (err.message || err);
+        }
+      };
+    }
     $("btnRenderMp4").onclick = async () => {
       toast("Rendering 1080x1920 MP4 via local FFmpeg…");
       const r = await api(`/api/projects/${project.id}/deck/${activeCard.id}/render`, { method: "POST" });

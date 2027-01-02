@@ -470,3 +470,19 @@ test("11. v3.7.0 Sovereign Publish API ($0/mo) lists 7 connectors, blocks rule v
   assert.equal(okData.platform, "x");
   assert.ok(okData.contentHash);
 });
+
+test("12. v3.8.0 Grok 4.7 integration exposes /api/health telemetry & live/fallback deck grok-review", async () => {
+  const health = await (await fetch(`${baseUrl}/api/health`)).json();
+  assert.equal(health.version, "3.8.0");
+  assert.equal(health.grok.provider, "xai");
+  assert.ok(health.grok.model.startsWith("grok-"));
+
+  const ws = await (await fetch(`${baseUrl}/api/projects/${projectId}/workspace`)).json();
+  const cardId = ws.deck[0].id;
+  const revRes = await fetch(`${baseUrl}/api/projects/${projectId}/deck/${cardId}/grok-review`, { method: "POST" });
+  assert.equal(revRes.status, 200);
+  const revData = await revRes.json();
+  assert.equal(revData.ok, true);
+  assert.equal(revData.review.provider, "xai");
+  assert.ok(revData.review.critique.length > 20);
+});

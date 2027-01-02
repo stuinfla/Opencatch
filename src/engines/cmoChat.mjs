@@ -1,5 +1,6 @@
 import { getAnalyticsOverview } from "./analytics.mjs";
 import { semanticQuery, getSonaWeights } from "./rvfIntelligence.mjs";
+import { callGrok } from "./grokClient.mjs";
 
 export async function answerCmoQuestion(db, project, question, effort = "medium") {
   const brief = db.prepare("SELECT * FROM foundation_docs WHERE project_id = ? AND doc_type = 'product_brief'").get(project.id);
@@ -28,9 +29,21 @@ export async function answerCmoQuestion(db, project, question, effort = "medium"
     reasoningSteps.push(`6. Cross-referenced Account Health across ${healthRows.length} platforms + ${sona.promotedPatterns.length} cross-project winning pattern(s).`);
   }
 
-  // Optional local Ollama integration if user explicitly sets OPENCATCH_OLLAMA_MODEL (zero paid API keys!)
+  // 1. Live xAI Grok 4.7 CMO Brain (matching Helix & AppealArmor) grounded in RuVector RVF + live funnel
   let answer = "";
-  if (process.env.OPENCATCH_OLLAMA_MODEL) {
+  const grokRes = await callGrok({
+    system: `You are the executive AI CMO for ${project.name} (${project.url}). Be direct, concrete, zero fluff, zero AI clichés. Use ONLY verified workspace numbers provided below.`,
+    prompt: `Workspace state:\n- SEO/GEO/CRO score: ${latestAudit?.score ?? "n/a"}/100 (${fixes.length} open fixes; top: ${topFixes.map(f => f.title).join("; ") || "none"})\n- Funnel: ${analytics.dailySummary}\n- Deck ready: ${deckReady}, Scheduled: ${scheduledPosts}, Community catches pending: ${pendingCatches}\n- RVF Semantic Context: ${rvfHits.map(h => h.title).join("; ") || "none"}\n\nQuestion: ${question}`,
+    maxTokens: effort === "high" ? 650 : 380,
+    timeoutMs: 12000
+  });
+  if (grokRes.ok && grokRes.text) {
+    answer = grokRes.text;
+    reasoningSteps.push(`6. Synthesized live executive recommendation via xAI Grok (${grokRes.model}).`);
+  }
+
+  // 2. Optional local Ollama fallback if explicitly configured
+  if (!answer && process.env.OPENCATCH_OLLAMA_MODEL) {
     try {
       const ollamaHost = process.env.OLLAMA_HOST || "http://127.0.0.1:11434";
       const res = await fetch(`${ollamaHost}/api/generate`, {

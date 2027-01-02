@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { semanticQuery } from "./rvfIntelligence.mjs";
 import { getSecret, getModelId } from "./localSecrets.mjs";
+import { probeGrokGeoCitation } from "./grokClient.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,6 +68,7 @@ async function probeLiveAiEngines(prompt, project) {
     if (claudeBin) jobs.push(probeAccountCli("claude", claudeBin, ["-p", q, "--output-format", "text", "--setting-sources", ""], domain, brandLower));
     if (geminiBin) jobs.push(probeAccountCli("gemini", geminiBin, ["--skip-trust", "-p", q], domain, brandLower));
     if (codexBin) jobs.push(probeAccountCli("chatgpt", codexBin, ["exec", q], domain, brandLower));
+    jobs.push(probeGrokGeoCitation(prompt, project));
 
     if (jobs.length) {
       const settled = await Promise.all(jobs);
@@ -76,16 +78,38 @@ async function probeLiveAiEngines(prompt, project) {
         const summary = valid.map(s => `${s.engine}:${s.cited === 1 ? "cited" : "no"}`).join(", ");
         return {
           attempted: true,
-          engine: `account-cli (${summary})`,
+          engine: `multi-engine (${summary})`,
           cited: citedEngines.length > 0 ? 1 : 0,
-          urls: citedEngines.map(e => `account://${e}`)
+          urls: citedEngines.map(e => `engine://${e}`)
         };
       }
     }
   }
 
-  // 2. Cloud/Vercel fallback: Dynamic newest-model Gemini Search Grounding via GOOGLE_GEMINI_KEY
-  return probeLiveGeminiCitation(prompt, project);
+  // 2. Cloud/Vercel multi-engine live probe: Gemini Search Grounding + xAI Grok 4.7 in parallel
+  const [gemRes, grokRes] = await Promise.all([
+    probeLiveGeminiCitation(prompt, project),
+    probeGrokGeoCitation(prompt, project)
+  ]);
+  const engines = [];
+  let cited = 0;
+  if (gemRes?.attempted) {
+    engines.push(`${gemRes.engine}:${gemRes.cited === 1 ? "cited" : "no"}`);
+    if (gemRes.cited === 1) cited = 1;
+  }
+  if (grokRes?.ok) {
+    engines.push(`${grokRes.engine}:${grokRes.cited === 1 ? "cited" : "no"}`);
+    if (grokRes.cited === 1) cited = 1;
+  }
+  if (engines.length) {
+    return {
+      attempted: true,
+      engine: engines.join(" + "),
+      cited,
+      urls: [...(gemRes?.urls || []), ...(grokRes?.ok && grokRes.cited === 1 ? ["xai://grok"] : [])]
+    };
+  }
+  return gemRes;
 }
 
 export function seedGeoPrompts(db, project) {
