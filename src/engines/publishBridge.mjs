@@ -178,6 +178,9 @@ export function validatePublishPayload(input) {
   if (platform === "linkedin") {
     if (text.length > 3000) errors.push(`LinkedIn post is ${text.length} chars (max 3000)`);
     if (/https?:\/\//.test(text)) errors.push("Move outbound URL from LinkedIn main body into firstComment");
+    const bareDomains = text.match(/\b[a-z0-9-]+\.(?:com|gov|org|net|io|ai|co)\b/gi) || [];
+    if (bareDomains.length > 0) errors.push(`Bare domain(s) in LinkedIn body (${[...new Set(bareDomains)].join(", ")}) will auto-generate a rogue link preview card — spell out the agency/brand name instead and put your client URL in firstComment`);
+    if (!firstComment || !/https?:\/\//.test(firstComment)) errors.push("LinkedIn requires your client URL in firstComment so readers actually have a clickable destination");
   }
   if (platform === "youtube-shorts") {
     if (!title) errors.push("YouTube Shorts requires a title (<= 100 chars)");
