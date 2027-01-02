@@ -437,3 +437,36 @@ test("10. v3.4.0 Mandatory 95+ Viral Quality Gate blocks weak cards (422) and un
   });
   assert.equal(okSched.status, 200);
 });
+
+test("11. v3.7.0 Sovereign Publish API ($0/mo) lists 7 connectors, blocks rule violations (422) & passes dry-run", async () => {
+  const statusRes = await fetch(`${baseUrl}/api/publish/status`);
+  assert.equal(statusRes.status, 200);
+  const status = await statusRes.json();
+  assert.equal(status.totalPlatforms, 7);
+
+  // Rejects X post > 280 chars or containing outbound URL in Tweet 1
+  const badX = await fetch(`${baseUrl}/api/publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ platform: "x", campaign: "t1", text: "Check https://appealarmor.com " + "a".repeat(270), dryRun: true })
+  });
+  assert.equal(badX.status, 422);
+
+  // Passes clean X post with link in firstComment (self-reply)
+  const okX = await fetch(`${baseUrl}/api/publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      platform: "x",
+      campaign: "appealarmor-test",
+      text: "85M in-network claims denied on HealthCare.gov in 2024 (19%). <1% appealed. Link in reply.",
+      firstComment: "Start free: https://appealarmor.com/?utm_source=x&utm_medium=social&utm_campaign=first100&utm_content=x_v1",
+      dryRun: true
+    })
+  });
+  assert.equal(okX.status, 200);
+  const okData = await okX.json();
+  assert.equal(okData.dryRun, true);
+  assert.equal(okData.platform, "x");
+  assert.ok(okData.contentHash);
+});

@@ -148,6 +148,9 @@ function updateSidebarBadges() {
     const avg = gp.length ? Math.round(gp.reduce((a, b) => a + (b.sov_score || 0), 0) / gp.length) : 0;
     $("badgeGeo").textContent = avg ? `${avg}%` : "—";
   }
+  if ($("badgePublish") && w.publishStatus) {
+    $("badgePublish").textContent = `${w.publishStatus.connectedCount}/${w.publishStatus.totalPlatforms}`;
+  }
   if ($("badgeB2b")) $("badgeB2b").textContent = String((w.b2bTriggers || []).filter(t => t.status === "new").length);
 }
 
@@ -174,6 +177,7 @@ function renderActiveTab() {
   });
   const map = {
     results: renderResultsDashboard,
+    publish: renderPublishApi,
     overview: renderOverview,
     foundation: renderFoundation,
     audits: renderAudits,
@@ -297,6 +301,102 @@ function renderResultsDashboard() {
       `).join("") : `<div style="color:var(--muted);font-size:13px;">Waiting for next live visitor or Start click from ${esc(project.url)}…</div>`}
     </div>
   `;
+}
+
+function renderPublishApi() {
+  const { project, publishStatus } = state.workspace;
+  const ps = publishStatus || { connectedCount: 0, totalPlatforms: 7, platforms: [], recent: [] };
+
+  $("pageTitle").textContent = `${project.name} — Sovereign Publish API ($0/mo)`;
+  $("pageSubtitle").textContent = `100% owned clean-room replacement for Postiz/Blotato/Ayrshare · Direct official platform REST APIs · Zero SaaS middleman.`;
+  $("topbarActions").innerHTML = `
+    <button class="btn btn-sm" id="btnRefreshPublish">↻ Refresh Connections</button>
+  `;
+  $("btnRefreshPublish").onclick = async () => { await loadWorkspace(); toast("Publish API status refreshed"); };
+
+  $("contentArea").innerHTML = `
+    <div class="card" style="margin-bottom:18px;border:1px solid rgba(16,185,129,0.4);">
+      <div class="card-title">
+        <span>Direct Platform Connectors (${ps.connectedCount}/${ps.totalPlatforms} Connected · $0/mo Forever)</span>
+        <span class="pill pill-green">Zero Middleman · Anti-Dup + Pacing Enforced</span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:12px;">
+        ${ps.platforms.map(p => `
+          <div style="padding:12px;border-radius:10px;border:1px solid ${p.connected ? "rgba(16,185,129,0.45)" : "var(--border)"};background:rgba(15,23,42,0.65);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>${esc(p.name)}</strong>
+              <span class="pill ${p.connected ? "pill-green" : ""}">${p.connected ? "✓ Connected" : "Needs Free Key"}</span>
+            </div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${esc(p.cost)} · Cap: ${p.sentToday}/${p.dailyCap} today</div>
+            <div style="font-size:11px;color:#94a3b8;margin-bottom:8px;">Env: <code>${esc(p.envVars.join(", "))}</code></div>
+            <a class="btn btn-sm" href="${esc(safeUrl(p.portalUrl))}" target="_blank" rel="noopener noreferrer">${p.connected ? "Developer Portal ↗" : "Get Free API Key (2 min) ↗"}</a>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title"><span>Direct Publish &amp; Dry-Run Tester</span><span class="pill pill-sky">POST /api/publish</span></div>
+        <div style="display:grid;gap:10px;">
+          <label style="font-size:12px;color:var(--muted);">Platform
+            <select id="pubPlatform" class="select-input" style="margin-top:4px;">
+              ${ps.platforms.map(p => `<option value="${esc(p.id)}">${esc(p.name)} (${p.connected ? "Connected" : "Dry-Run Ready"})</option>`).join("")}
+            </select>
+          </label>
+          <label style="font-size:12px;color:var(--muted);">Campaign ID
+            <input id="pubCampaign" class="text-input" value="${esc(project.slug)}-launch" style="width:100%;margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" />
+          </label>
+          <label style="font-size:12px;color:var(--muted);">Post Body (zero raw backticks; keep LinkedIn/X links in First Comment)
+            <textarea id="pubText" rows="5" style="width:100%;margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="Paste verified 95+ post copy..."></textarea>
+          </label>
+          <label style="font-size:12px;color:var(--muted);">First Comment / Self-Reply (optional — outbound UTM link goes here)
+            <input id="pubComment" style="width:100%;margin-top:4px;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);" placeholder="https://appealarmor.com/?utm_source=..." />
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" id="btnPubDryRun">✓ Validate (Dry-Run)</button>
+            <button class="btn btn-primary" id="btnPubLive">🚀 Publish Live Now</button>
+          </div>
+          <div id="pubOutput" style="font-size:12px;color:var(--muted);white-space:pre-wrap;"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Sovereign Publish Ledger (${ps.recent.length})</span><span class="pill pill-green">Zero-Duplicate Lock</span></div>
+        ${ps.recent.length ? ps.recent.map(r => `
+          <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px;">
+            <div><strong>${esc(r.platform.toUpperCase())}</strong> · <span class="pill ${r.status === "published" ? "pill-green" : ""}">${esc(r.status)}</span> · ${esc(r.campaign)}</div>
+            <div style="color:var(--muted);margin-top:2px;">${esc(r.payload_summary || r.error_message || "")}</div>
+            ${r.live_url ? `<a href="${esc(safeUrl(r.live_url))}" target="_blank" rel="noopener noreferrer" style="color:var(--sky);">${esc(r.live_url)} ↗</a>` : ""}
+          </div>
+        `).join("") : `<div style="color:var(--muted);font-size:13px;padding:12px 0;">No live API publishes yet. Connect any free developer key above (Bluesky takes 10 seconds; Reddit/LinkedIn/X/YouTube take ~2 min once) and publish directly with zero SaaS fees.</div>`}
+      </div>
+    </div>
+  `;
+
+  const runPub = async (dryRun) => {
+    const out = $("pubOutput");
+    out.textContent = dryRun ? "Validating rules, char limits, anti-dup & pacing..." : "Publishing directly via official platform API...";
+    try {
+      const res = await api("/api/publish", {
+        method: "POST",
+        body: {
+          projectId: project.id,
+          platform: $("pubPlatform").value,
+          campaign: $("pubCampaign").value.trim() || `${project.slug}-launch`,
+          text: $("pubText").value,
+          firstComment: $("pubComment").value.trim(),
+          dryRun
+        }
+      });
+      out.textContent = JSON.stringify(res, null, 2);
+      if (!dryRun) await loadWorkspace();
+    } catch (e) {
+      out.textContent = `Blocked / Error: ${e.message}`;
+    }
+  };
+  $("btnPubDryRun").onclick = () => runPub(true);
+  $("btnPubLive").onclick = () => runPub(false);
 }
 
 function renderOverview() {

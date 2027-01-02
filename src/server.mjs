@@ -40,6 +40,7 @@ import { generateFixPrPlan } from "./engines/autoPr.mjs";
 import { buildMorningExecutiveBrief, validateSocialPublish } from "./engines/executiveBrief.mjs";
 import { scoreContentViralGate, upgradeCardTo95 } from "./engines/viralGate.mjs";
 import { hydrateFromBlob, persistToBlob, isBlobPersistenceEnabled } from "./engines/blobState.mjs";
+import { getPublishStatus, dispatchSovereignPublish } from "./engines/publishBridge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -482,7 +483,20 @@ export function createRequestHandler(dbPath) {
       if (pathname === "/api/health") {
         const count = db.prepare("SELECT COUNT(*) AS c FROM projects").get().c;
         const intel = await getIntelligenceTelemetry(0);
-        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.6.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+        return json(res, 200, { ok: true, app: "OpenCatch", version: "3.7.0", persistence: isBlobPersistenceEnabled() ? "vercel-blob-private" : "local-sqlite", publishEngine: "sovereign-direct-oauth-7", engine: intel.engine, embedding: intel.embedding, rvf: intel.rvf, projects: count, languages: SUPPORTED_LANGUAGES });
+      }
+
+      // Sovereign Publish API ($0/mo clean-room Postiz/Blotato replacement — 7 direct platform APIs)
+      if (pathname === "/api/publish/status" && req.method === "GET") {
+        if (!isAuthorized(req)) return json(res, 401, { error: "Authentication required" });
+        return json(res, 200, getPublishStatus(db));
+      }
+      if (pathname === "/api/publish" && req.method === "POST") {
+        if (!isAuthorized(req)) return json(res, 401, { error: "Authentication required" });
+        const body = await readBody(req);
+        const result = await dispatchSovereignPublish(db, body);
+        if (result.ok && !result.dryRun) await persistToBlob(db);
+        return json(res, result.statusCode || (result.ok ? 200 : 400), result);
       }
 
       // Portfolio 60-Second Morning Executive Brief
@@ -635,10 +649,11 @@ export function createRequestHandler(dbPath) {
           const fixPrs = db.prepare("SELECT * FROM fix_prs WHERE project_id = ? ORDER BY id DESC LIMIT 10").all(projectId);
           const founderVideos = db.prepare("SELECT * FROM founder_videos WHERE project_id = ? ORDER BY id DESC LIMIT 10").all(projectId);
           const llmsBlock = buildLlmsTxtBlock(project, geoPrompts);
+          const publishStatus = getPublishStatus(db);
           return json(res, 200, {
             project, docs, tasks, audits, targets, catches, deck, media, blogs, health,
             analytics, chat, intelligence, geoPrompts, llmsBlock, experiments, revenue,
-            b2bTriggers, competitors, fixPrs, founderVideos, origin
+            b2bTriggers, competitors, fixPrs, founderVideos, publishStatus, origin
           });
         }
 
